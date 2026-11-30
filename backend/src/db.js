@@ -391,10 +391,160 @@ export function getCallById(id) {
   return row ? parseCall(row) : null;
 }
 
+export function isPhoneLikeName(name = '') {
+  const s = String(name || '').trim();
+  if (!s) return true;
+  if (/^(whatsapp contact|unknown client|unknown lead|client)$/i.test(s)) return true;
+  const stripped = s.replace(/[\s\-()+]/g, '');
+  return /^\d{7,16}$/.test(stripped);
+}
+
+export function applyContactNameByPhone(phone, contactName) {
+  const cleanName = String(contactName || '').trim();
+  const digits = String(phone || '').replace(/\D/g, '');
+  const last10 = digits.length >= 10 ? digits.slice(-10) : '';
+  if (!last10 || isPhoneLikeName(cleanName)) return { updated: 0 };
+
+  let updated = 0;
+  const matchingLeads = all('SELECT id, client_name, company FROM leads WHERE client_phone LIKE ?', [`%${last10}`]);
+  for (const lead of matchingLeads) {
+    if (isPhoneLikeName(lead.client_name)) {
+      const nextCompany = isPhoneLikeName(lead.company) ? cleanName : lead.company;
+      run('UPDATE leads SET client_name = ?, company = ? WHERE id = ?', [cleanName, nextCompany, lead.id]);
+      run('UPDATE whatsapp_messages SET client_name = ? WHERE lead_id = ?', [cleanName, lead.id]);
+      run('UPDATE pitch_evaluations SET client_name = ? WHERE lead_id = ?', [cleanName, lead.id]);
+      updated += 1;
+    }
+  }
+
+  // Also update any whatsapp_messages matching that phone whose client_name is phone-like
+  const waRows = all('SELECT id, client_name FROM whatsapp_messages WHERE client_phone LIKE ?', [`%${last10}`]);
+  for (const w of waRows) {
+    if (isPhoneLikeName(w.client_name)) {
+      run('UPDATE whatsapp_messages SET client_name = ? WHERE id = ?', [cleanName, w.id]);
+    }
+  }
+
+  if (updated > 0) persistDb();
+  return { updated };
+}
+
+export function updateLeadProfile(leadId, updates = {}) {
+  const existing = get('SELECT * FROM leads WHERE id = ?', [leadId]);
+  if (!existing) return null;
+
+  const company = updates.company != null ? String(updates.company).trim() : existing.company;
+  let clientName =
+    updates.client_name != null
+      ? String(updates.client_name).trim() || existing.client_name
+      : existing.client_name;
+  if (isPhoneLikeName(clientName) && company && !isPhoneLikeName(company)) {
+    clientName = company;
+  }
+  const email = updates.email != null ? String(updates.email).trim().toLowerCase() : existing.email;
+  const stage = updates.stage != null ? String(updates.stage).trim() || existing.stage : existing.stage;
+  const hotness = updates.hotness != null ? String(updates.hotness).trim().toLowerCase() || existing.hotness : existing.hotness;
+  const zohoUrl = updates.zoho_url != null ? String(updates.zoho_url).trim() : existing.zoho_url;
+
+  run(
+    `UPDATE leads
+     SET client_name = ?, company = ?, email = ?, stage = ?, hotness = ?, zoho_url = ?
+     WHERE id = ?`,
+    [clientName, company, email, stage, hotness, zohoUrl, leadId],
+  );
+
+  if (clientName && !isPhoneLikeName(clientName)) {
+    run('UPDATE whatsapp_messages SET client_name = ? WHERE lead_id = ?', [clientName, leadId]);
+    run('UPDATE pitch_evaluations SET client_name = ? WHERE lead_id = ?', [clientName, leadId]);
+  }
+
+  persistDb();
+  return get('SELECT * FROM leads WHERE id = ?', [leadId]);
+}
+
+export function mergeDuplicateLeadsByPhone() {
+  const allLeads = all('SELECT * FROM leads WHERE client_phone IS NOT NULL AND client_phone != ""');
+  const groups = new Map();
+
+  for (const l of allLeads) {
+    const digits = String(l.client_phone || '').replace(/\D/g, '');
+    const last10 = digits.length >= 10 ? digits.slice(-10) : '';
+    if (!last10) continue;
+    if (!groups.has(last10)) groups.set(last10, []);
+    groups.get(last10).push(l);
+  }
+
+  let mergedCount = 0;
+  for (const [, group] of groups.entries()) {
+    if (group.length < 2) continue;
+
+    // Score each lead: prefer Zoho-linked, non-phone name, email present
+    const scored = [...group].sort((a, b) => {
+      const score = (x) =>
+        (String(x.id).startsWith('zoho-') ? 100 : 0) +
+        (x.zoho_url ? 50 : 0) +
+        (!isPhoneLikeName(x.client_name) ? 30 : 0) +
+        (x.email ? 10 : 0);
+      return score(b) - score(a);
+    });
+
+    const primary = scored[0];
+    for (const dup of scored.slice(1)) {
+      const bestName = !isPhoneLikeName(primary.client_name)
+        ? primary.client_name
+        : !isPhoneLikeName(dup.client_name)
+          ? dup.client_name
+          : primary.client_name;
+      const bestCompany = !isPhoneLikeName(primary.company)
+        ? primary.company
+        : !isPhoneLikeName(dup.company)
+          ? dup.company
+          : bestName;
+      const bestEmail = primary.email || dup.email || '';
+      const bestZohoUrl = primary.zoho_url || dup.zoho_url || '';
+
+      run(
+        'UPDATE leads SET client_name = ?, company = ?, email = ?, zoho_url = ? WHERE id = ?',
+        [bestName, bestCompany, bestEmail, bestZohoUrl, primary.id],
+      );
+      run('UPDATE calls SET lead_id = ? WHERE lead_id = ?', [primary.id, dup.id]);
+      run('UPDATE whatsapp_messages SET lead_id = ?, client_name = ? WHERE lead_id = ?', [primary.id, bestName, dup.id]);
+      run('UPDATE activities SET lead_id = ? WHERE lead_id = ?', [primary.id, dup.id]);
+      run('UPDATE zoho_emails SET lead_id = ? WHERE lead_id = ?', [primary.id, dup.id]);
+      run('UPDATE campaign_events SET lead_id = ? WHERE lead_id = ?', [primary.id, dup.id]);
+      run('UPDATE pitch_evaluations SET lead_id = ?, client_name = ? WHERE lead_id = ?', [primary.id, bestName, dup.id]);
+      run('DELETE FROM leads WHERE id = ?', [dup.id]);
+      mergedCount += 1;
+    }
+  }
+
+  if (mergedCount > 0) {
+    console.log(`[Lead Merge] Merged ${mergedCount} duplicate lead(s) by 10-digit phone.`);
+    persistDb();
+  }
+
+  // Fallback: if any lead has no real client_name but has a valid company name, promote company -> client_name
+  let companyPromoted = 0;
+  for (const l of all('SELECT id, client_name, company FROM leads WHERE company IS NOT NULL AND company != ""')) {
+    if (isPhoneLikeName(l.client_name) && !isPhoneLikeName(l.company)) {
+      run('UPDATE leads SET client_name = ? WHERE id = ?', [l.company.trim(), l.id]);
+      run('UPDATE whatsapp_messages SET client_name = ? WHERE lead_id = ?', [l.company.trim(), l.id]);
+      run('UPDATE pitch_evaluations SET client_name = ? WHERE lead_id = ?', [l.company.trim(), l.id]);
+      companyPromoted += 1;
+    }
+  }
+  if (companyPromoted > 0) {
+    persistDb();
+  }
+
+  return { merged: mergedCount, companyPromoted };
+}
+
 export function listLeads() {
   return all(
     `SELECT l.*,
       (SELECT COUNT(*) FROM calls c WHERE c.lead_id = l.id) AS call_count,
+      (SELECT COUNT(*) FROM whatsapp_messages w WHERE w.lead_id = l.id AND length(replace(w.client_phone, '+', '')) <= 15 AND w.client_phone NOT LIKE '+120363%') AS whatsapp_count,
       (SELECT MAX(created_at) FROM activities a WHERE a.lead_id = l.id) AS last_activity_at
      FROM leads l
      ORDER BY last_activity_at DESC, client_name ASC`,
@@ -1833,8 +1983,9 @@ export function createExecutive({ name, email = '', phone = '', role = 'executiv
 }
 
 export function deleteExecutive(id) {
-  const existing = get('SELECT id FROM users WHERE id = ?', [id]);
+  const existing = get('SELECT id, role FROM users WHERE id = ?', [id]);
   if (!existing) return false;
+  if (String(existing.role || '').toLowerCase() === 'admin') return false;
   run('DELETE FROM devices WHERE user_id = ?', [id]);
   run('DELETE FROM users WHERE id = ?', [id]);
   persistDb();
@@ -1905,8 +2056,8 @@ export function syncExecutiveDirectoryFromCalling(callingUsers = []) {
           }
         } else {
           run(
-            'INSERT INTO devices (id, user_id, employee_name, employee_phone, platform, status) VALUES (?, ?, ?, ?, ?, ?)',
-            [`dev-${existingUser.id}`, existingUser.id, callingName, e164Phone, 'android', 'active'],
+            'INSERT INTO devices (id, user_id, employee_name, employee_phone) VALUES (?, ?, ?, ?)',
+            [`dev-${existingUser.id}`, existingUser.id, callingName, e164Phone],
           );
           updated += 1;
         }
@@ -1919,8 +2070,8 @@ export function syncExecutiveDirectoryFromCalling(callingUsers = []) {
           [userId, callingName, `${slug}@climeto.com`, 'executive'],
         );
         run(
-          'INSERT OR IGNORE INTO devices (id, user_id, employee_name, employee_phone, platform, status) VALUES (?, ?, ?, ?, ?, ?)',
-          [devId, userId, callingName, e164Phone, 'android', 'active'],
+          'INSERT OR IGNORE INTO devices (id, user_id, employee_name, employee_phone) VALUES (?, ?, ?, ?)',
+          [devId, userId, callingName, e164Phone],
         );
         updated += 1;
       }
@@ -2698,6 +2849,1103 @@ export function deleteKnowledgeDoc(id) {
   persistDb();
   return true;
 }
+
+// ============================================================
+// Role-Based User Auth & Executive Tracking Dashboard
+// ============================================================
+
+export function sanitizeUser(user) {
+  if (!user) return null;
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email || '',
+    role: user.role || 'executive',
+    phone: user.phone || '',
+    is_active: Number(user.is_active ?? 1) === 1,
+    has_password: Boolean(user.password_hash),
+    last_login_at: user.last_login_at || null,
+  };
+}
+
+export function getUserAuthById(id) {
+  if (!id) return null;
+  return get(
+    `SELECT u.id, u.name, u.email, u.role, u.password_hash, u.is_active, u.last_login_at,
+            d.employee_phone AS phone
+     FROM users u
+     LEFT JOIN devices d ON d.user_id = u.id
+     WHERE u.id = ?
+     LIMIT 1`,
+    [id],
+  );
+}
+
+export function getUserAuthByEmail(email) {
+  const clean = String(email || '').trim().toLowerCase();
+  if (!clean) return null;
+  return get(
+    `SELECT u.id, u.name, u.email, u.role, u.password_hash, u.is_active, u.last_login_at,
+            d.employee_phone AS phone
+     FROM users u
+     LEFT JOIN devices d ON d.user_id = u.id
+     WHERE LOWER(u.email) = ?
+     LIMIT 1`,
+    [clean],
+  );
+}
+
+export function recordUserLogin(id) {
+  if (!id) return;
+  run('UPDATE users SET last_login_at = ? WHERE id = ?', [new Date().toISOString(), id]);
+  persistDb();
+}
+
+export function ensureDefaultAdminUser(hashPasswordFn) {
+  const adminEmail = String(process.env.ADMIN_EMAIL || 'admin@climeto.com').trim().toLowerCase();
+  const adminPassword = String(process.env.ADMIN_PASSWORD || 'Climeto@2026');
+  const existingAdmin = get(
+    "SELECT id, password_hash FROM users WHERE LOWER(role) IN ('admin', 'manager') AND password_hash IS NOT NULL AND password_hash != '' LIMIT 1",
+  );
+  if (existingAdmin) return existingAdmin;
+
+  const byEmail = get('SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1', [adminEmail]);
+  const hash = hashPasswordFn(adminPassword);
+  if (byEmail) {
+    run("UPDATE users SET role = 'admin', password_hash = ?, is_active = 1 WHERE id = ?", [hash, byEmail.id]);
+    persistDb();
+    return getUserAuthById(byEmail.id);
+  }
+
+  const adminId = 'u-admin';
+  run(
+    "INSERT OR REPLACE INTO users (id, name, email, role, password_hash, is_active) VALUES (?, ?, ?, 'admin', ?, 1)",
+    [adminId, 'Climeto Admin', adminEmail, hash],
+  );
+  persistDb();
+  return getUserAuthById(adminId);
+}
+
+export function listAuthUsers() {
+  return all(
+    `SELECT u.id, u.name, u.email, u.role, u.password_hash, u.is_active, u.last_login_at,
+            d.employee_phone AS phone
+     FROM users u
+     LEFT JOIN devices d ON d.user_id = u.id
+     ORDER BY CASE WHEN LOWER(u.role) IN ('admin','manager') THEN 0 ELSE 1 END, u.name ASC`,
+  ).map(sanitizeUser);
+}
+
+export function upsertAuthUser({ id = '', name, email, phone = '', role = 'executive', passwordHash = null, isActive = true } = {}) {
+  const cleanName = String(name || '').trim();
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanPhone = String(phone || '').trim();
+  const cleanRole = ['admin', 'manager', 'executive'].includes(String(role || '').toLowerCase())
+    ? String(role).toLowerCase()
+    : 'executive';
+
+  if (!cleanName && !id) throw new Error('Name is required');
+  if (!cleanEmail && !id) throw new Error('Company email is required');
+
+  const existing =
+    (id ? get('SELECT * FROM users WHERE id = ?', [id]) : null) ||
+    (cleanEmail ? get('SELECT * FROM users WHERE LOWER(email) = ?', [cleanEmail]) : null) ||
+    (cleanName
+      ? get(
+          "SELECT * FROM users WHERE LOWER(name) = ? AND (password_hash IS NULL OR password_hash = '') LIMIT 1",
+          [cleanName.toLowerCase()],
+        )
+      : null);
+
+  let targetId = existing?.id || id;
+  if (existing) {
+    const nextName = cleanName || existing.name;
+    const nextEmail = cleanEmail || existing.email;
+    run(
+      `UPDATE users
+       SET name = ?, email = ?, role = ?, is_active = ?,
+           password_hash = COALESCE(?, password_hash)
+       WHERE id = ?`,
+      [nextName, nextEmail, cleanRole, isActive ? 1 : 0, passwordHash || null, existing.id],
+    );
+  } else {
+    const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'user';
+    targetId = `u-${slug}-${randomUUID().slice(0, 4)}`;
+    run(
+      `INSERT INTO users (id, name, email, role, password_hash, is_active)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [targetId, cleanName, cleanEmail, cleanRole, passwordHash || null, isActive ? 1 : 0],
+    );
+  }
+
+  if (cleanPhone) {
+    const dev = get('SELECT id FROM devices WHERE user_id = ?', [targetId]);
+    if (dev) {
+      run('UPDATE devices SET employee_name = ?, employee_phone = ? WHERE id = ?', [
+        cleanName || existing?.name || 'Executive',
+        cleanPhone,
+        dev.id,
+      ]);
+    } else {
+      run(
+        'INSERT INTO devices (id, user_id, employee_name, employee_phone) VALUES (?, ?, ?, ?)',
+        [`dev-${targetId}`, targetId, cleanName || existing?.name || 'Executive', cleanPhone],
+      );
+    }
+  }
+
+  persistDb();
+  return sanitizeUser(getUserAuthById(targetId));
+}
+
+export function updateUserPassword(id, passwordHash) {
+  const existing = get('SELECT id FROM users WHERE id = ?', [id]);
+  if (!existing) return null;
+  run('UPDATE users SET password_hash = ? WHERE id = ?', [passwordHash, id]);
+  persistDb();
+  return sanitizeUser(getUserAuthById(id));
+}
+
+function resolveRangeCutoff(range = 'all') {
+  const r = String(range || 'all').toLowerCase();
+  const now = new Date();
+  if (r === 'today') {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    return start.toISOString();
+  }
+  if (r === '7d') {
+    return new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  }
+  if (r === '30d') {
+    return new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString();
+  }
+  return '';
+}
+
+function matchesExecIdentity(recordVal, scope) {
+  if (!scope) return true;
+  const raw = String(recordVal || '').trim().toLowerCase();
+  if (!raw) return false;
+  const name = String(scope.name || '').trim().toLowerCase();
+  const email = String(scope.email || '').trim().toLowerCase();
+  const digits10 = String(scope.phone || '').replace(/\D/g, '').slice(-10);
+  if (name && (raw === name || raw.includes(name))) return true;
+  if (email && (raw === email || raw.includes(email))) return true;
+  if (digits10 && digits10.length === 10 && raw.replace(/\D/g, '').endsWith(digits10)) return true;
+  return false;
+}
+
+export function filterRecordsForExecutive(records = [], scope, getters = []) {
+  if (!scope) return records;
+  return records.filter((rec) =>
+    getters.some((fn) => matchesExecIdentity(fn(rec), scope)),
+  );
+}
+
+export function getScopedDashboardData(execScope = null) {
+  if (!execScope) return getDashboardData();
+
+  const allCalls = listCalls({}).filter(
+    (c) => matchesExecIdentity(c.executive_name, execScope) || (execScope.userId && c.user_id === execScope.userId),
+  );
+  const allWa = all(
+    `SELECT * FROM whatsapp_messages
+     WHERE length(replace(client_phone, '+', '')) <= 15
+       AND client_phone NOT LIKE '+120363%'
+     ORDER BY timestamp DESC`,
+  ).filter((w) => matchesExecIdentity(w.executive_name, execScope));
+
+  const allEmails = all('SELECT * FROM zoho_emails ORDER BY sent_at DESC').filter(
+    (e) => matchesExecIdentity(e.executive_email, execScope) || matchesExecIdentity(e.executive_name, execScope),
+  );
+
+  const leadIds = new Set();
+  for (const r of [...allCalls, ...allWa, ...allEmails]) {
+    if (r.lead_id) leadIds.add(r.lead_id);
+  }
+  const allLeads = listLeads().filter(
+    (l) => leadIds.has(l.id) || (execScope.userId && l.owner_id === execScope.userId) || matchesExecIdentity(l.owner_id, execScope),
+  );
+  const evals = listPitchEvaluations({ limit: 1000 }).filter((ev) => matchesExecIdentity(ev.executive_name, execScope));
+  const avgPitch = evals.length
+    ? Number((evals.reduce((s, e) => s + Number(e.manager_score ?? e.overall_score ?? 0), 0) / evals.length).toFixed(1))
+    : null;
+
+  return {
+    stats: {
+      total_calls: allCalls.length,
+      total_leads: allLeads.length,
+      zoho_leads: allLeads.filter((l) => String(l.id).startsWith('zoho-')).length,
+      hot_leads: allLeads.filter((l) => l.hotness === 'hot').length,
+      promises: allCalls.filter((c) => c.promise && !['No promise', 'No firm promise'].includes(c.promise)).length,
+      whatsapp_messages: allWa.length,
+      campaign_events: 0,
+      zoho_emails: allEmails.length,
+      pitch_evaluated: evals.length,
+      avg_pitch_score: avgPitch,
+    },
+    recent: allCalls.slice(0, 5),
+    recentWhatsApp: allWa.slice(0, 5),
+    recentCampaigns: [],
+    teamSnapshot: [
+      {
+        executive_name: execScope.name,
+        call_count: allCalls.length,
+        evaluated_count: evals.length,
+        avg_score: avgPitch,
+      },
+    ],
+    recentLeads: allLeads.slice(0, 6),
+  };
+}
+
+export function getExecutivesDashboard({ range = 'all', search = '' } = {}) {
+  const cutoff = resolveRangeCutoff(range);
+  const authUsers = listAuthUsers();
+  const userByKey = new Map();
+  for (const u of authUsers) {
+    userByKey.set(u.name.toLowerCase(), u);
+    if (u.email) userByKey.set(u.email.toLowerCase(), u);
+  }
+
+  const buckets = new Map();
+  function ensureBucket(rawIdentifier) {
+    const resolved = resolveUnifiedExecutive(rawIdentifier || 'Sales Executive');
+    const key = resolved.canonicalName;
+    if (!key) return null;
+    if (!buckets.has(key)) {
+      const authMeta = userByKey.get(key.toLowerCase()) || userByKey.get((resolved.email || '').toLowerCase()) || null;
+      buckets.set(key, {
+        key,
+        user_id: resolved.userId || authMeta?.id || null,
+        name: key,
+        email: resolved.email || authMeta?.email || '',
+        phone: resolved.phone || authMeta?.phone || '',
+        role: authMeta?.role || 'executive',
+        is_active: authMeta ? authMeta.is_active : true,
+        has_login: authMeta ? authMeta.has_password : false,
+        last_login_at: authMeta?.last_login_at || null,
+        calls: 0,
+        talk_seconds: 0,
+        promises: 0,
+        whatsapp_sent: 0,
+        whatsapp_received: 0,
+        wa_clients: new Set(),
+        emails_sent: 0,
+        emails_received: 0,
+        lead_ids: new Set(),
+        pitch_evaluated: 0,
+        pitch_score_sum: 0,
+        pillar_sums: { opener: 0, discovery: 0, value_pitch: 0, objection_handling: 0, closing: 0, followup: 0 },
+        pillar_counts: { opener: 0, discovery: 0, value_pitch: 0, objection_handling: 0, closing: 0, followup: 0 },
+        gap_counts: new Map(),
+        last_active_at: null,
+      });
+    }
+    return buckets.get(key);
+  }
+
+  function touchActive(bucket, ts) {
+    if (!ts) return;
+    if (!bucket.last_active_at || new Date(ts).getTime() > new Date(bucket.last_active_at).getTime()) {
+      bucket.last_active_at = ts;
+    }
+  }
+
+  // Seed buckets with all registered non-admin executives
+  for (const u of authUsers) {
+    if (u.role === 'executive') ensureBucket(u.name);
+  }
+
+  // 1. Calls
+  const callRows = cutoff
+    ? all('SELECT id, lead_id, executive_name, duration_seconds, promise, created_at FROM calls WHERE created_at >= ?', [cutoff])
+    : all('SELECT id, lead_id, executive_name, duration_seconds, promise, created_at FROM calls');
+  for (const c of callRows) {
+    const b = ensureBucket(c.executive_name);
+    if (!b) continue;
+    b.calls += 1;
+    b.talk_seconds += Number(c.duration_seconds || 0);
+    if (c.promise && !['No promise', 'No firm promise', 'Pending follow-up'].includes(c.promise)) {
+      b.promises += 1;
+    }
+    if (c.lead_id) b.lead_ids.add(c.lead_id);
+    touchActive(b, c.created_at);
+  }
+
+  // 2. WhatsApp messages
+  const waRows = cutoff
+    ? all(
+        `SELECT id, lead_id, executive_name, client_phone, direction, timestamp
+         FROM whatsapp_messages
+         WHERE timestamp >= ?
+           AND length(replace(client_phone, '+', '')) <= 15
+           AND client_phone NOT LIKE '+120363%'`,
+        [cutoff],
+      )
+    : all(
+        `SELECT id, lead_id, executive_name, client_phone, direction, timestamp
+         FROM whatsapp_messages
+         WHERE length(replace(client_phone, '+', '')) <= 15
+           AND client_phone NOT LIKE '+120363%'`,
+      );
+  for (const w of waRows) {
+    const b = ensureBucket(w.executive_name);
+    if (!b) continue;
+    if (w.direction === 'incoming') b.whatsapp_received += 1;
+    else b.whatsapp_sent += 1;
+    if (w.client_phone) b.wa_clients.add(w.client_phone);
+    if (w.lead_id) b.lead_ids.add(w.lead_id);
+    touchActive(b, w.timestamp);
+  }
+
+  // 3. Zoho Emails
+  const emailRows = cutoff
+    ? all('SELECT id, lead_id, executive_name, executive_email, direction, sent_at FROM zoho_emails WHERE sent_at >= ?', [cutoff])
+    : all('SELECT id, lead_id, executive_name, executive_email, direction, sent_at FROM zoho_emails');
+  for (const e of emailRows) {
+    const b = ensureBucket(e.executive_email || e.executive_name);
+    if (!b) continue;
+    if (e.direction === 'outbound') b.emails_sent += 1;
+    else b.emails_received += 1;
+    if (e.lead_id) b.lead_ids.add(e.lead_id);
+    touchActive(b, e.sent_at);
+  }
+
+  // 4. Pitch Evaluations
+  const evalRows = listPitchEvaluations({ limit: 1500 }).filter((ev) => !cutoff || (ev.created_at && ev.created_at >= cutoff));
+  for (const ev of evalRows) {
+    const b = ensureBucket(ev.executive_name);
+    if (!b) continue;
+    b.pitch_evaluated += 1;
+    b.pitch_score_sum += Number(ev.manager_score ?? ev.overall_score ?? 0);
+    for (const p of Object.keys(b.pillar_sums)) {
+      const val = Number(ev.scores?.[p]);
+      if (!Number.isNaN(val) && val > 0) {
+        b.pillar_sums[p] += val;
+        b.pillar_counts[p] += 1;
+      }
+    }
+    for (const gap of ev.gaps || []) {
+      const g = String(gap).trim();
+      if (g) b.gap_counts.set(g, (b.gap_counts.get(g) || 0) + 1);
+    }
+  }
+
+  // 5. Leads & Hot Leads map
+  const allLeads = all('SELECT id, owner_id, hotness, zoho_url FROM leads');
+  const leadById = new Map(allLeads.map((l) => [l.id, l]));
+
+  const executives = Array.from(buckets.values())
+    .map((b) => {
+      if (b.user_id) {
+        for (const l of allLeads) {
+          if (l.owner_id === b.user_id || String(l.owner_id || '').toLowerCase() === b.name.toLowerCase()) {
+            b.lead_ids.add(l.id);
+          }
+        }
+      }
+      let hotLeads = 0;
+      let zohoLeads = 0;
+      for (const lid of b.lead_ids) {
+        const l = leadById.get(lid);
+        if (!l) continue;
+        if (l.hotness === 'hot') hotLeads += 1;
+        if (String(l.id).startsWith('zoho-') || l.zoho_url) zohoLeads += 1;
+      }
+
+      const pillars = {};
+      let weakestPillar = null;
+      let lowestVal = Infinity;
+      for (const p of Object.keys(b.pillar_sums)) {
+        const avg = b.pillar_counts[p] > 0 ? Number((b.pillar_sums[p] / b.pillar_counts[p]).toFixed(1)) : 0;
+        pillars[p] = avg;
+        if (b.pillar_counts[p] > 0 && avg < lowestVal) {
+          lowestVal = avg;
+          weakestPillar = p;
+        }
+      }
+
+      const topFocus = Array.from(b.gap_counts.entries()).sort((a, c) => c[1] - a[1])[0]?.[0] || '';
+      const avgPitch = b.pitch_evaluated > 0 ? Number((b.pitch_score_sum / b.pitch_evaluated).toFixed(1)) : null;
+
+      return {
+        key: b.key,
+        user_id: b.user_id,
+        name: b.name,
+        email: b.email,
+        phone: b.phone,
+        role: b.role,
+        is_active: b.is_active,
+        has_login: b.has_login,
+        last_login_at: b.last_login_at,
+        calls: b.calls,
+        talk_minutes: Math.round(b.talk_seconds / 60),
+        avg_call_sec: b.calls > 0 ? Math.round(b.talk_seconds / b.calls) : 0,
+        promises: b.promises,
+        whatsapp_sent: b.whatsapp_sent,
+        whatsapp_received: b.whatsapp_received,
+        whatsapp_total: b.whatsapp_sent + b.whatsapp_received,
+        whatsapp_clients: b.wa_clients.size,
+        emails_sent: b.emails_sent,
+        emails_received: b.emails_received,
+        emails_total: b.emails_sent + b.emails_received,
+        leads_total: b.lead_ids.size,
+        hot_leads: hotLeads,
+        zoho_leads: zohoLeads,
+        pitch_evaluated: b.pitch_evaluated,
+        avg_pitch_score: avgPitch,
+        weakest_pillar: weakestPillar,
+        pillars,
+        top_focus: topFocus,
+        last_active_at: b.last_active_at,
+      };
+    })
+    .filter((ex) => {
+      const q = String(search || '').trim().toLowerCase();
+      if (!q) return true;
+      return `${ex.name} ${ex.email} ${ex.phone}`.toLowerCase().includes(q);
+    })
+    .sort((a, b) => (b.calls + b.whatsapp_total + b.emails_total) - (a.calls + a.whatsapp_total + a.emails_total));
+
+  const scoredExecs = executives.filter((e) => e.avg_pitch_score != null);
+  const teamAvgPitch = scoredExecs.length
+    ? Number((scoredExecs.reduce((s, e) => s + e.avg_pitch_score, 0) / scoredExecs.length).toFixed(1))
+    : null;
+
+  return {
+    range,
+    team_summary: {
+      total_executives: executives.length,
+      total_calls: executives.reduce((s, e) => s + e.calls, 0),
+      total_talk_minutes: executives.reduce((s, e) => s + e.talk_minutes, 0),
+      total_whatsapp: executives.reduce((s, e) => s + e.whatsapp_total, 0),
+      total_emails: executives.reduce((s, e) => s + e.emails_total, 0),
+      total_hot_leads: executives.reduce((s, e) => s + e.hot_leads, 0),
+      team_avg_pitch: teamAvgPitch,
+    },
+    executives,
+  };
+}
+
+export function getExecutiveDetail(executiveKey, { range = 'all' } = {}) {
+  const cutoff = resolveRangeCutoff(range);
+  const dash = getExecutivesDashboard({ range });
+  const targetLower = String(executiveKey || '').trim().toLowerCase();
+  const profile = dash.executives.find(
+    (e) =>
+      e.key.toLowerCase() === targetLower ||
+      String(e.user_id || '').toLowerCase() === targetLower ||
+      String(e.email || '').toLowerCase() === targetLower,
+  );
+  if (!profile) return null;
+
+  const scope = { userId: profile.user_id, name: profile.name, email: profile.email, phone: profile.phone };
+  const calls = listCalls({})
+    .filter((c) => (!cutoff || c.created_at >= cutoff) && (matchesExecIdentity(c.executive_name, scope) || (scope.userId && c.user_id === scope.userId)))
+    .slice(0, 50);
+
+  const whatsapp = all(
+    `SELECT * FROM whatsapp_messages
+     WHERE length(replace(client_phone, '+', '')) <= 15
+       AND client_phone NOT LIKE '+120363%'
+     ORDER BY timestamp DESC LIMIT 300`,
+  )
+    .filter((w) => (!cutoff || w.timestamp >= cutoff) && matchesExecIdentity(w.executive_name, scope))
+    .slice(0, 50);
+
+  const emails = all('SELECT * FROM zoho_emails ORDER BY sent_at DESC LIMIT 200')
+    .filter((e) => (!cutoff || e.sent_at >= cutoff) && (matchesExecIdentity(e.executive_email, scope) || matchesExecIdentity(e.executive_name, scope)))
+    .slice(0, 50);
+
+  const leadIds = new Set([...calls.map((c) => c.lead_id), ...whatsapp.map((w) => w.lead_id), ...emails.map((e) => e.lead_id)].filter(Boolean));
+  const hotLeads = listLeads()
+    .filter((l) => (leadIds.has(l.id) || (scope.userId && l.owner_id === scope.userId)) && l.hotness === 'hot')
+    .slice(0, 50);
+
+  const evaluations = listPitchEvaluations({ limit: 500 })
+    .filter((ev) => (!cutoff || ev.created_at >= cutoff) && matchesExecIdentity(ev.executive_name, scope))
+    .slice(0, 30);
+
+  const roleplays = listRoleplaySessions({ executive: profile.name, limit: 15 });
+
+  return {
+    profile,
+    calls,
+    whatsapp,
+    emails,
+    hot_leads: hotLeads,
+    evaluations,
+    roleplays,
+  };
+}
+
+export function exportExecutivesDashboardCsv({ range = 'all' } = {}) {
+  const { executives } = getExecutivesDashboard({ range });
+  const headers = [
+    'Executive Name',
+    'Email',
+    'Phone',
+    'Calls',
+    'Talk Time (Min)',
+    'WhatsApp Sent',
+    'WhatsApp Received',
+    'Emails Sent',
+    'Emails Received',
+    'Total Leads',
+    'Hot Leads',
+    'Pitch Evals',
+    'Avg Pitch Score',
+    'Weakest Pillar',
+    'Last Active',
+  ];
+  const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = [
+    headers.map(esc).join(','),
+    ...executives.map((e) =>
+      [
+        e.name,
+        e.email,
+        e.phone,
+        e.calls,
+        e.talk_minutes,
+        e.whatsapp_sent,
+        e.whatsapp_received,
+        e.emails_sent,
+        e.emails_received,
+        e.leads_total,
+        e.hot_leads,
+        e.pitch_evaluated,
+        e.avg_pitch_score ?? '',
+        e.weakest_pillar ?? '',
+        e.last_active_at ?? '',
+      ]
+        .map(esc)
+        .join(','),
+    ),
+  ];
+  return lines.join('\n');
+}
+
+// ============================================================
+// Auto-Synced Tasks (Calls + WhatsApp + Zoho Emails + Manual)
+// ============================================================
+
+const GENERIC_NON_ACTIONS = new Set([
+  '',
+  '-',
+  'none',
+  'n/a',
+  'na',
+  'no promise',
+  'no firm promise',
+  'no action',
+  'no action needed',
+  'none identified',
+  'not specified',
+]);
+
+function isMeaningfulActionText(val = '') {
+  const clean = String(val || '').trim();
+  if (clean.length < 4) return false;
+  return !GENERIC_NON_ACTIONS.has(clean.toLowerCase());
+}
+
+function addHoursIso(baseIso, hours = 24) {
+  const ms = baseIso ? new Date(baseIso).getTime() : Date.now();
+  const safeMs = Number.isFinite(ms) ? ms : Date.now();
+  return new Date(safeMs + hours * 60 * 60 * 1000).toISOString();
+}
+
+export function syncAutoTasksFromWorkspace() {
+  const nowIso = new Date().toISOString();
+  let inserted = 0;
+
+  function insertAutoTask({
+    sourceKey,
+    sourceType,
+    sourceId,
+    leadId = '',
+    rawExec = '',
+    rawExecEmail = '',
+    clientName = '',
+    clientPhone = '',
+    title,
+    description = '',
+    priority = 'medium',
+    dueAt = null,
+    createdAt = nowIso,
+  }) {
+    if (!sourceKey || !title) return;
+    const existing = get('SELECT id FROM tasks WHERE source_key = ?', [sourceKey]);
+    if (existing) return;
+
+    const resolved = resolveUnifiedExecutive(rawExecEmail || rawExec || 'Sales Executive');
+    const execName = resolved.canonicalName || rawExec || 'Sales Executive';
+    const execEmail = resolved.email || rawExecEmail || '';
+    const taskId = `task-${randomUUID().slice(0, 12)}`;
+
+    run(
+      `INSERT OR IGNORE INTO tasks
+       (id, source_key, source_type, source_id, lead_id, executive_name, executive_email,
+        client_name, client_phone, title, description, priority, status, due_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+      [
+        taskId,
+        sourceKey,
+        sourceType,
+        String(sourceId || ''),
+        String(leadId || ''),
+        execName,
+        execEmail,
+        String(clientName || '').trim(),
+        String(clientPhone || '').trim(),
+        String(title).trim().slice(0, 180),
+        String(description || '').trim().slice(0, 500),
+        priority,
+        dueAt || addHoursIso(createdAt, 24),
+        createdAt || nowIso,
+        nowIso,
+      ],
+    );
+    inserted += 1;
+  }
+
+  // 1. Sync from Calls (promises, next actions, or missed/short follow-ups)
+  const recentCalls = all(
+    `SELECT id, lead_id, executive_name, client_name, client_phone, promise, next_action,
+            summary, sentiment, duration_seconds, created_at
+     FROM calls
+     ORDER BY created_at DESC
+     LIMIT 200`,
+  );
+
+  for (const c of recentCalls) {
+    const hasPromise = isMeaningfulActionText(c.promise);
+    const hasNext = isMeaningfulActionText(c.next_action);
+    if (!hasPromise && !hasNext) continue;
+
+    const clientLabel = c.client_name || c.client_phone || 'Client';
+    const title = hasPromise
+      ? `Call Promise (${clientLabel}): ${String(c.promise).trim()}`
+      : `Call Follow-up (${clientLabel}): ${String(c.next_action).trim()}`;
+    const descParts = [];
+    if (hasPromise) descParts.push(`Promise: ${c.promise}`);
+    if (hasNext) descParts.push(`Next Action: ${c.next_action}`);
+    if (c.summary) descParts.push(`Summary: ${c.summary}`);
+
+    insertAutoTask({
+      sourceKey: `call:${c.id}`,
+      sourceType: 'call',
+      sourceId: c.id,
+      leadId: c.lead_id || '',
+      rawExec: c.executive_name,
+      clientName: clientLabel,
+      clientPhone: c.client_phone || '',
+      title,
+      description: descParts.join(' | '),
+      priority: hasPromise ? 'high' : 'medium',
+      dueAt: addHoursIso(c.created_at, hasPromise ? 12 : 24),
+      createdAt: c.created_at || nowIso,
+    });
+  }
+
+  // 2. Sync from WhatsApp (unanswered latest client messages + action-keyword client queries)
+  const recentWa = all(
+    `SELECT id, lead_id, executive_name, client_name, client_phone, direction, message, timestamp
+     FROM whatsapp_messages
+     WHERE length(replace(client_phone, '+', '')) <= 15
+       AND client_phone NOT LIKE '+120363%'
+     ORDER BY timestamp DESC
+     LIMIT 250`,
+  );
+
+  const actionKeywordRe =
+    /\b(quote|quotation|price|pricing|rate|certificate|proposal|epr|target|order|update|urgent|call|share|send|mail|invoice|payment|bhej|bata|kab|chahiye|required)\b/i;
+  const seenClientThread = new Set();
+
+  for (const w of recentWa) {
+    const threadKey = `${String(w.executive_name || '').toLowerCase()}::${String(w.client_phone || '').replace(/\D/g, '').slice(-10)}`;
+    const isLatestInThread = !seenClientThread.has(threadKey);
+    seenClientThread.add(threadKey);
+
+    if (w.direction !== 'incoming') continue;
+    const msgText = String(w.message || '').trim();
+    if (!msgText) continue;
+
+    const isUnansweredLatest = isLatestInThread;
+    const hasActionCue = actionKeywordRe.test(msgText);
+    if (!isUnansweredLatest && !hasActionCue) continue;
+
+    const clientLabel = w.client_name || w.client_phone || 'WhatsApp Client';
+    const title = isUnansweredLatest
+      ? `Reply on WhatsApp to ${clientLabel}`
+      : `WhatsApp Action (${clientLabel})`;
+
+    insertAutoTask({
+      sourceKey: `wa:${w.id}`,
+      sourceType: 'whatsapp',
+      sourceId: w.id,
+      leadId: w.lead_id || '',
+      rawExec: w.executive_name,
+      clientName: clientLabel,
+      clientPhone: w.client_phone || '',
+      title,
+      description: msgText,
+      priority: isUnansweredLatest ? 'high' : 'medium',
+      dueAt: addHoursIso(w.timestamp, 6),
+      createdAt: w.timestamp || nowIso,
+    });
+  }
+
+  // 3. Sync from Zoho Emails (inbound client emails needing reply)
+  const recentEmails = all(
+    `SELECT id, lead_id, executive_name, executive_email, client_name, client_email,
+            direction, subject, summary, body_snippet, sent_at
+     FROM zoho_emails
+     WHERE direction = 'inbound'
+     ORDER BY sent_at DESC
+     LIMIT 100`,
+  );
+
+  for (const e of recentEmails) {
+    const subject = String(e.subject || 'Client Email').trim();
+    const clientLabel = e.client_name || e.client_email || 'Client';
+    insertAutoTask({
+      sourceKey: `email:${e.id}`,
+      sourceType: 'email',
+      sourceId: e.id,
+      leadId: e.lead_id || '',
+      rawExec: e.executive_name,
+      rawExecEmail: e.executive_email,
+      clientName: clientLabel,
+      clientPhone: '',
+      title: `Reply to Email (${clientLabel}): ${subject}`,
+      description: e.summary || e.body_snippet || subject,
+      priority: 'medium',
+      dueAt: addHoursIso(e.sent_at, 24),
+      createdAt: e.sent_at || nowIso,
+    });
+  }
+
+  if (inserted > 0) {
+    persistDb();
+  }
+  return { inserted };
+}
+
+export function getTasksPayload({
+  scope = null,
+  status = '',
+  sourceType = '',
+  executive = '',
+  search = '',
+  range = 'all',
+  dateFrom = '',
+  dateTo = '',
+  autoSync = true,
+} = {}) {
+  if (autoSync) {
+    syncAutoTasksFromWorkspace();
+  }
+
+  let rows = all(
+    `SELECT * FROM tasks
+     ORDER BY
+       CASE status WHEN 'pending' THEN 0 WHEN 'in_progress' THEN 1 WHEN 'done' THEN 2 ELSE 3 END ASC,
+       CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC,
+       created_at DESC`,
+  );
+
+  if (scope) {
+    rows = filterRecordsForExecutive(rows, scope, [
+      (t) => t.executive_name,
+      (t) => t.executive_email,
+    ]);
+  }
+
+  // Apply date filter (quick range OR custom From/To dates)
+  let startMs = null;
+  let endMs = null;
+  if (dateFrom || dateTo) {
+    if (dateFrom) {
+      const d = new Date(`${dateFrom}T00:00:00`);
+      if (Number.isFinite(d.getTime())) startMs = d.getTime();
+    }
+    if (dateTo) {
+      const d = new Date(`${dateTo}T23:59:59.999`);
+      if (Number.isFinite(d.getTime())) endMs = d.getTime();
+    }
+  } else {
+    const r = String(range || 'all').toLowerCase();
+    const now = new Date();
+    if (r === 'today') {
+      startMs = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime();
+      endMs = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime();
+    } else if (r === 'yesterday') {
+      const y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+      startMs = new Date(y.getFullYear(), y.getMonth(), y.getDate(), 0, 0, 0, 0).getTime();
+      endMs = new Date(y.getFullYear(), y.getMonth(), y.getDate(), 23, 59, 59, 999).getTime();
+    } else if (r === '7d') {
+      startMs = now.getTime() - 7 * 24 * 60 * 60 * 1000;
+    } else if (r === '30d') {
+      startMs = now.getTime() - 30 * 24 * 60 * 60 * 1000;
+    }
+  }
+
+  if (startMs !== null || endMs !== null) {
+    rows = rows.filter((t) => {
+      const ms = t.created_at ? new Date(t.created_at).getTime() : NaN;
+      if (!Number.isFinite(ms)) return false;
+      if (startMs !== null && ms < startMs) return false;
+      if (endMs !== null && ms > endMs) return false;
+      return true;
+    });
+  }
+
+  // Compute scoped stats BEFORE UI tab/search filters
+  const execCountMap = new Map();
+  for (const t of rows) {
+    const key = t.executive_name || 'Sales Executive';
+    execCountMap.set(key, (execCountMap.get(key) || 0) + 1);
+  }
+
+  const stats = {
+    total: rows.length,
+    pending: rows.filter((t) => t.status === 'pending').length,
+    in_progress: rows.filter((t) => t.status === 'in_progress').length,
+    done: rows.filter((t) => t.status === 'done').length,
+    high_priority: rows.filter((t) => t.priority === 'high' && t.status !== 'done' && t.status !== 'dismissed').length,
+    from_calls: rows.filter((t) => t.source_type === 'call').length,
+    from_whatsapp: rows.filter((t) => t.source_type === 'whatsapp').length,
+    from_emails: rows.filter((t) => t.source_type === 'email').length,
+    manual: rows.filter((t) => t.source_type === 'manual').length,
+    executives: Array.from(execCountMap.entries())
+      .map(([name, count]) => ({ executive_name: name, task_count: count }))
+      .sort((a, b) => b.task_count - a.task_count),
+  };
+
+  let filtered = rows;
+  if (status && status !== 'all') {
+    if (status === 'open') {
+      filtered = filtered.filter((t) => t.status === 'pending' || t.status === 'in_progress');
+    } else {
+      filtered = filtered.filter((t) => t.status === status);
+    }
+  }
+  if (sourceType && sourceType !== 'all') {
+    filtered = filtered.filter((t) => t.source_type === sourceType);
+  }
+  if (!scope && executive) {
+    const exLower = executive.toLowerCase();
+    filtered = filtered.filter(
+      (t) =>
+        String(t.executive_name || '').toLowerCase().includes(exLower) ||
+        String(t.executive_email || '').toLowerCase().includes(exLower),
+    );
+  }
+  if (search) {
+    const q = search.toLowerCase();
+    filtered = filtered.filter((t) =>
+      `${t.title || ''} ${t.description || ''} ${t.client_name || ''} ${t.client_phone || ''} ${t.executive_name || ''}`
+        .toLowerCase()
+        .includes(q),
+    );
+  }
+
+  return { tasks: filtered, stats };
+}
+
+export function createManualTask({
+  title,
+  description = '',
+  priority = 'medium',
+  dueAt = null,
+  executiveName = 'Sales Executive',
+  executiveEmail = '',
+  clientName = '',
+  clientPhone = '',
+  leadId = '',
+} = {}) {
+  const cleanTitle = String(title || '').trim();
+  if (!cleanTitle) {
+    throw new Error('Task title is required');
+  }
+  const cleanPriority = ['high', 'medium', 'low'].includes(String(priority).toLowerCase())
+    ? String(priority).toLowerCase()
+    : 'medium';
+  const nowIso = new Date().toISOString();
+  const id = `task-${randomUUID().slice(0, 12)}`;
+  const sourceKey = `manual:${id}`;
+
+  run(
+    `INSERT INTO tasks
+     (id, source_key, source_type, source_id, lead_id, executive_name, executive_email,
+      client_name, client_phone, title, description, priority, status, due_at, created_at, updated_at)
+     VALUES (?, ?, 'manual', '', ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+    [
+      id,
+      sourceKey,
+      String(leadId || ''),
+      String(executiveName || 'Sales Executive').trim(),
+      String(executiveEmail || '').trim().toLowerCase(),
+      String(clientName || '').trim(),
+      String(clientPhone || '').trim(),
+      cleanTitle.slice(0, 180),
+      String(description || '').trim().slice(0, 500),
+      cleanPriority,
+      dueAt || addHoursIso(nowIso, 24),
+      nowIso,
+      nowIso,
+    ],
+  );
+  persistDb();
+  return get('SELECT * FROM tasks WHERE id = ?', [id]);
+}
+
+export function updateTaskById(id, updates = {}, scope = null) {
+  const existing = get('SELECT * FROM tasks WHERE id = ?', [id]);
+  if (!existing) return { notFound: true };
+
+  if (scope) {
+    const owns =
+      matchesExecIdentity(existing.executive_name, scope) ||
+      matchesExecIdentity(existing.executive_email, scope);
+    if (!owns) return { forbidden: true };
+  }
+
+  const nextStatus = ['pending', 'in_progress', 'done', 'dismissed'].includes(updates.status)
+    ? updates.status
+    : existing.status;
+  const nextPriority = ['high', 'medium', 'low'].includes(updates.priority)
+    ? updates.priority
+    : existing.priority;
+  const nextTitle = updates.title !== undefined ? String(updates.title).trim() || existing.title : existing.title;
+  const nextDesc = updates.description !== undefined ? String(updates.description).trim() : existing.description;
+  const nextFeedback =
+    updates.feedback !== undefined ? String(updates.feedback || '').trim().slice(0, 1000) : (existing.feedback || '');
+  const nextDue = updates.dueAt !== undefined ? updates.dueAt : existing.due_at;
+  const nowIso = new Date().toISOString();
+  const completedAt =
+    nextStatus === 'done'
+      ? existing.completed_at || nowIso
+      : nextStatus === 'pending' || nextStatus === 'in_progress'
+        ? null
+        : existing.completed_at;
+
+  run(
+    `UPDATE tasks
+     SET title = ?, description = ?, feedback = ?, priority = ?, status = ?, due_at = ?, completed_at = ?, updated_at = ?
+     WHERE id = ?`,
+    [nextTitle, nextDesc, nextFeedback, nextPriority, nextStatus, nextDue, completedAt, nowIso, id],
+  );
+  persistDb();
+  return { task: get('SELECT * FROM tasks WHERE id = ?', [id]) };
+}
+
+export function deleteTaskById(id, scope = null) {
+  const existing = get('SELECT * FROM tasks WHERE id = ?', [id]);
+  if (!existing) return { notFound: true };
+
+  if (scope) {
+    const owns =
+      matchesExecIdentity(existing.executive_name, scope) ||
+      matchesExecIdentity(existing.executive_email, scope);
+    if (!owns) return { forbidden: true };
+  }
+
+  run('DELETE FROM tasks WHERE id = ?', [id]);
+  persistDb();
+  return { deleted: true, id };
+}
+
+export function getConnectedCallingNumbers() {
+  const devices = all(`
+    SELECT d.id, d.user_id, d.employee_name, d.employee_phone, u.name AS user_name, u.email AS user_email
+    FROM devices d
+    LEFT JOIN users u ON u.id = d.user_id
+    WHERE d.employee_phone IS NOT NULL AND d.employee_phone != ''
+    ORDER BY d.rowid ASC
+  `);
+
+  const callStats = all(`
+    SELECT executive_name, COUNT(*) AS call_count, MAX(created_at) AS last_call_at
+    FROM calls
+    GROUP BY executive_name
+  `);
+
+  const byKey = new Map();
+  const cutoff24h = Date.now() - 24 * 60 * 60 * 1000;
+
+  for (const dev of devices) {
+    const rawPhone = String(dev.employee_phone || '').trim();
+    const last10 = rawPhone.replace(/\D/g, '').slice(-10);
+    const name = String(dev.user_name || dev.employee_name || rawPhone).trim();
+    const key = last10.length === 10 ? last10 : name.toLowerCase();
+    if (!byKey.has(key)) {
+      byKey.set(key, {
+        id: dev.id,
+        name,
+        email: dev.user_email || '',
+        phone: rawPhone,
+        call_count: 0,
+        last_call_at: null,
+        active_today: false,
+      });
+    }
+  }
+
+  for (const cs of callStats) {
+    const execName = String(cs.executive_name || '').trim();
+    if (!execName) continue;
+    const resolved = resolveUnifiedExecutive(execName);
+    const last10 = String(resolved.phone || execName).replace(/\D/g, '').slice(-10);
+    let entry = (last10.length === 10 ? byKey.get(last10) : null) || null;
+    if (!entry) {
+      for (const val of byKey.values()) {
+        if (val.name.toLowerCase() === (resolved.canonicalName || execName).toLowerCase()) {
+          entry = val;
+          break;
+        }
+      }
+    }
+    if (!entry) {
+      const key = last10.length === 10 ? last10 : (resolved.canonicalName || execName).toLowerCase();
+      entry = {
+        id: `calling-${key}`,
+        name: resolved.canonicalName || execName,
+        email: resolved.email || '',
+        phone: resolved.phone || '',
+        call_count: 0,
+        last_call_at: null,
+        active_today: false,
+      };
+      byKey.set(key, entry);
+    }
+    entry.call_count += Number(cs.call_count || 0);
+    if (
+      cs.last_call_at &&
+      (!entry.last_call_at || new Date(cs.last_call_at).getTime() > new Date(entry.last_call_at).getTime())
+    ) {
+      entry.last_call_at = cs.last_call_at;
+    }
+  }
+
+  const numbers = Array.from(byKey.values())
+    .map((item) => ({
+      ...item,
+      active_today: Boolean(item.last_call_at && new Date(item.last_call_at).getTime() >= cutoff24h),
+    }))
+    .sort((a, b) => b.call_count - a.call_count);
+
+  return {
+    total_connected: numbers.length,
+    active_today_count: numbers.filter((n) => n.active_today).length,
+    numbers,
+  };
+}
+
+
 
 
 

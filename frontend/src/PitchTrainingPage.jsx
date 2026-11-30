@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PaginationBar, usePagination } from './PaginationBar.jsx';
+import { useAuth } from './AuthContext.jsx';
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:4200';
 
@@ -47,6 +48,7 @@ const subCardStyle = {
 };
 
 export default function PitchTrainingPage() {
+  const { isManager, user } = useAuth();
   const [activeTab, setActiveTab] = useState('coaching'); // coaching | playbook | roleplay | knowledge
   const [coaching, setCoaching] = useState(null);
   const [playbook, setPlaybook] = useState([]);
@@ -80,12 +82,98 @@ export default function PitchTrainingPage() {
   const [pbResponse, setPbResponse] = useState('');
   const [savingRule, setSavingRule] = useState(false);
 
-  // Roleplay state
+  // Roleplay state (Voice + Text)
   const [rpExecName, setRpExecName] = useState('');
   const [rpScenarioId, setRpScenarioId] = useState('price-negotiator');
   const [activeRoleplay, setActiveRoleplay] = useState(null);
   const [rpInput, setRpInput] = useState('');
   const [rpBusy, setRpBusy] = useState(false);
+  const [rpVoiceReply, setRpVoiceReply] = useState(true);
+  const [rpVoiceLang, setRpVoiceLang] = useState('en-IN'); // en-IN | hi-IN
+  const [rpListening, setRpListening] = useState(false);
+  const [rpTranscribing, setRpTranscribing] = useState(false);
+  const [rpRecordSec, setRpRecordSec] = useState(0);
+  const [rpMicLevel, setRpMicLevel] = useState(0);
+  const [rpVoiceNotice, setRpVoiceNotice] = useState('');
+  const mediaRecorderRef = useRef(null);
+  const mediaStreamRef = useRef(null);
+  const audioChunksRef = useRef([]);
+  const recordTimerRef = useRef(null);
+  const audioCtxRef = useRef(null);
+  const meterTimerRef = useRef(null);
+
+  const micSupported =
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.mediaDevices?.getUserMedia) &&
+    typeof window !== 'undefined' &&
+    Boolean(window.MediaRecorder);
+  const speechSynthSupported =
+    typeof window !== 'undefined' && Boolean(window.speechSynthesis);
+
+  const speakClientLine = useCallback(
+    (text) => {
+      if (!speechSynthSupported || !text) return;
+      try {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(String(text));
+        utter.lang = rpVoiceLang;
+        utter.rate = 1.02;
+        const voices = window.speechSynthesis.getVoices?.() || [];
+        const preferred =
+          voices.find((v) => v.lang?.toLowerCase() === rpVoiceLang.toLowerCase()) ||
+          voices.find((v) => v.lang?.toLowerCase().includes('-in')) ||
+          null;
+        if (preferred) utter.voice = preferred;
+        window.speechSynthesis.speak(utter);
+      } catch {
+        // Ignore TTS playback errors
+      }
+    },
+    [rpVoiceLang, speechSynthSupported],
+  );
+
+  const cleanupMicStream = useCallback(() => {
+    if (recordTimerRef.current) {
+      clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (meterTimerRef.current) {
+      clearInterval(meterTimerRef.current);
+      meterTimerRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+      mediaStreamRef.current = null;
+    }
+    setRpListening(false);
+    setRpRecordSec(0);
+    setRpMicLevel(0);
+  }, []);
+
+  const stopVoiceCapture = useCallback(() => {
+    try {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      } else {
+        cleanupMicStream();
+      }
+    } catch {
+      cleanupMicStream();
+    }
+  }, [cleanupMicStream]);
+
+  useEffect(() => {
+    return () => {
+      cleanupMicStream();
+      if (typeof window !== 'undefined' && window.speechSynthesis) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, [cleanupMicStream]);
 
   // EPR Knowledge Base state
   const [uploadingDocs, setUploadingDocs] = useState(false);
@@ -331,6 +419,8 @@ export default function PitchTrainingPage() {
   async function handleStartRoleplay(scenarioIdOverride) {
     const targetScenario = scenarioIdOverride || rpScenarioId;
     setRpScenarioId(targetScenario);
+    stopVoiceCapture();
+    setRpVoiceNotice('');
     try {
       setRpBusy(true);
       const res = await fetch(`${API_BASE}/api/training/roleplay/start`, {
@@ -345,6 +435,10 @@ export default function PitchTrainingPage() {
       if (json.success) {
         setActiveRoleplay(json.data);
         setRpInput('');
+        const opening = json.data?.messages?.[0]?.text;
+        if (rpVoiceReply && opening) {
+          speakClientLine(opening);
+        }
       }
     } catch (err) {
       setBanner(`Roleplay start error: ${err.message}`);
@@ -353,12 +447,13 @@ export default function PitchTrainingPage() {
     }
   }
 
-  async function handleSendRoleplayMessage(e) {
-    e.preventDefault();
-    if (!activeRoleplay || !rpInput.trim() || rpBusy) return;
+  async function sendRoleplayText(rawText) {
+    const msg = String(rawText || '').trim();
+    if (!activeRoleplay || !msg || rpBusy) return;
+    stopVoiceCapture();
+    setRpVoiceNotice('');
     try {
       setRpBusy(true);
-      const msg = rpInput.trim();
       setRpInput('');
       const res = await fetch(`${API_BASE}/api/training/roleplay/${activeRoleplay.id}/message`, {
         method: 'POST',
@@ -366,11 +461,142 @@ export default function PitchTrainingPage() {
         body: JSON.stringify({ message: msg }),
       });
       const json = await res.json();
-      if (json.success) setActiveRoleplay(json.data);
+      if (json.success) {
+        setActiveRoleplay(json.data);
+        const msgs = json.data?.messages || [];
+        const latest = msgs[msgs.length - 1];
+        if (rpVoiceReply && latest?.role === 'prospect' && latest?.text) {
+          speakClientLine(latest.text);
+        }
+      }
     } catch (err) {
       setBanner(`Roleplay reply error: ${err.message}`);
     } finally {
       setRpBusy(false);
+    }
+  }
+
+  async function handleSendRoleplayMessage(e) {
+    e.preventDefault();
+    await sendRoleplayText(rpInput);
+  }
+
+  async function handleToggleMic() {
+    if (!micSupported) {
+      setRpVoiceNotice('Microphone recording is not supported in this browser.');
+      return;
+    }
+
+    if (rpListening) {
+      stopVoiceCapture();
+      return;
+    }
+
+    try {
+      if (speechSynthSupported) window.speechSynthesis.cancel();
+      setRpVoiceNotice('Requesting microphone access...');
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      audioChunksRef.current = [];
+
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+          ? 'audio/webm'
+          : '';
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        const chunks = [...audioChunksRef.current];
+        const finalMime = recorder.mimeType || 'audio/webm';
+        cleanupMicStream();
+
+        if (!chunks.length) {
+          setRpVoiceNotice('No audio captured. Please click 🎤 Speak and try again.');
+          return;
+        }
+
+        const blob = new Blob(chunks, { type: finalMime });
+        if (blob.size < 800) {
+          setRpVoiceNotice('Recording was too short. Please speak for at least 1 second.');
+          return;
+        }
+
+        try {
+          setRpTranscribing(true);
+          setRpVoiceNotice('⏳ Transcribing your voice with Gemini AI...');
+          const fd = new FormData();
+          fd.append('audio', blob, 'roleplay-voice.webm');
+          const res = await fetch(`${API_BASE}/api/training/roleplay/transcribe`, {
+            method: 'POST',
+            body: fd,
+          });
+          const json = await res.json();
+          if (!res.ok || !json.success) {
+            throw new Error(json.message || 'Transcription failed');
+          }
+          const spoken = String(json.data?.text || '').trim();
+          if (spoken) {
+            setRpInput((prev) => (prev ? `${prev} ${spoken}` : spoken));
+            setRpVoiceNotice('✅ Voice transcribed! Review or click Send.');
+          } else {
+            setRpVoiceNotice('No speech detected in recording. Please speak closer to the mic.');
+          }
+        } catch (err) {
+          setRpVoiceNotice(`Voice transcription error: ${err.message}`);
+        } finally {
+          setRpTranscribing(false);
+        }
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start(250);
+      setRpListening(true);
+      setRpRecordSec(0);
+      setRpVoiceNotice('🔴 Recording... speak your Hinglish / English pitch, then click Stop');
+      recordTimerRef.current = setInterval(() => {
+        setRpRecordSec((s) => s + 1);
+      }, 1000);
+
+      // Live mic input level meter so user immediately sees if mic is picking up sound
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          const source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          source.connect(analyser);
+          const dataArr = new Uint8Array(analyser.frequencyBinCount);
+          audioCtxRef.current = ctx;
+          meterTimerRef.current = setInterval(() => {
+            analyser.getByteTimeDomainData(dataArr);
+            let peak = 0;
+            for (let i = 0; i < dataArr.length; i += 1) {
+              const v = Math.abs(dataArr[i] - 128);
+              if (v > peak) peak = v;
+            }
+            setRpMicLevel(Math.min(100, Math.round((peak / 64) * 100)));
+          }, 120);
+        }
+      } catch {
+        // Ignore meter setup error
+      }
+    } catch (err) {
+      cleanupMicStream();
+      setRpVoiceNotice(
+        err.name === 'NotAllowedError'
+          ? 'Microphone permission blocked. Click the lock/mic icon in the browser address bar to Allow.'
+          : err.name === 'NotFoundError'
+            ? 'No microphone detected on this PC.'
+            : `Mic error: ${err.message}`,
+      );
     }
   }
 
@@ -516,14 +742,16 @@ export default function PitchTrainingPage() {
             >
               {analyzing ? '⏳ Analyzing...' : '✨ Analyze Calls & WhatsApp'}
             </button>
-            <a
-              className="ghost-button"
-              href={`${API_BASE}/api/training/export-jsonl`}
-              download="climeto-pitch-finetune.jsonl"
-              style={{ padding: '0.5rem 0.85rem', fontSize: '0.82rem', textDecoration: 'none' }}
-            >
-              ⬇️ Export JSONL
-            </a>
+            {isManager ? (
+              <a
+                className="ghost-button"
+                href={`${API_BASE}/api/training/export-jsonl`}
+                download="climeto-pitch-finetune.jsonl"
+                style={{ padding: '0.5rem 0.85rem', fontSize: '0.82rem', textDecoration: 'none' }}
+              >
+                ⬇️ Export JSONL
+              </a>
+            ) : null}
           </div>
         </div>
 
@@ -1034,27 +1262,31 @@ export default function PitchTrainingPage() {
                     ) : (
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
                         <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
-                          <button
-                            type="button"
-                            className="ghost-button"
-                            onClick={() => handleQuickApprove(ev)}
-                            style={{ padding: '0.32rem 0.75rem', fontSize: '0.78rem' }}
-                          >
-                            👍 Approve
-                          </button>
-                          <button
-                            type="button"
-                            className="ghost-button"
-                            onClick={() => {
-                              setEditingEvalId(ev.id);
-                              setEditScore(String(ev.manager_score ?? ev.overall_score ?? ''));
-                              setEditTryLine(ev.manager_try_line || ev.try_line || '');
-                              setEditNote(ev.manager_note || '');
-                            }}
-                            style={{ padding: '0.32rem 0.75rem', fontSize: '0.78rem' }}
-                          >
-                            ✏️ Edit &amp; Teach AI
-                          </button>
+                          {isManager ? (
+                            <>
+                              <button
+                                type="button"
+                                className="ghost-button"
+                                onClick={() => handleQuickApprove(ev)}
+                                style={{ padding: '0.32rem 0.75rem', fontSize: '0.78rem' }}
+                              >
+                                👍 Approve
+                              </button>
+                              <button
+                                type="button"
+                                className="ghost-button"
+                                onClick={() => {
+                                  setEditingEvalId(ev.id);
+                                  setEditScore(String(ev.manager_score ?? ev.overall_score ?? ''));
+                                  setEditTryLine(ev.manager_try_line || ev.try_line || '');
+                                  setEditNote(ev.manager_note || '');
+                                }}
+                                style={{ padding: '0.32rem 0.75rem', fontSize: '0.78rem' }}
+                              >
+                                ✏️ Edit &amp; Teach AI
+                              </button>
+                            </>
+                          ) : null}
                         </div>
                         <button
                           type="button"
@@ -1232,15 +1464,69 @@ export default function PitchTrainingPage() {
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', borderBottom: '1px solid #e2e8f0', paddingBottom: '0.7rem' }}>
                 <div>
                   <strong style={{ fontSize: '1rem', color: '#0f172a' }}>{activeRoleplay.scenario_title}</strong>
-                  <div style={{ fontSize: '0.8rem', color: '#64748b' }}>Executive: {activeRoleplay.executive_name}</div>
+                  <div style={{ fontSize: '0.8rem', color: '#64748b' }}>Executive: {activeRoleplay.executive_name} · Voice + Text Mode</div>
                 </div>
-                <div style={{ display: 'flex', gap: '0.5rem' }}>
+                <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <select
+                    value={rpVoiceLang}
+                    onChange={(e) => setRpVoiceLang(e.target.value)}
+                    title="Voice recognition & speaker language"
+                    style={{
+                      padding: '0.32rem 0.55rem',
+                      borderRadius: '8px',
+                      border: '1px solid #cbd5e1',
+                      fontSize: '0.78rem',
+                      background: '#f8fafc',
+                    }}
+                  >
+                    <option value="en-IN">🇮🇳 English (India)</option>
+                    <option value="hi-IN">🇮🇳 Hindi / Hinglish</option>
+                  </select>
+                  {speechSynthSupported ? (
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      onClick={() => {
+                        const next = !rpVoiceReply;
+                        setRpVoiceReply(next);
+                        if (!next) window.speechSynthesis.cancel();
+                      }}
+                      style={{
+                        padding: '0.34rem 0.7rem',
+                        fontSize: '0.78rem',
+                        borderColor: rpVoiceReply ? '#86efac' : '#cbd5e1',
+                        background: rpVoiceReply ? '#dcfce7' : '#ffffff',
+                        color: rpVoiceReply ? '#166534' : '#475569',
+                      }}
+                    >
+                      {rpVoiceReply ? '🔊 Client Voice: ON' : '🔇 Client Voice: OFF'}
+                    </button>
+                  ) : null}
                   {activeRoleplay.status === 'active' ? (
-                    <button type="button" className="primary-button" disabled={rpBusy} onClick={handleFinishRoleplay} style={{ padding: '0.38rem 0.85rem', fontSize: '0.8rem' }}>
+                    <button
+                      type="button"
+                      className="primary-button"
+                      disabled={rpBusy}
+                      onClick={() => {
+                        stopVoiceCapture();
+                        if (speechSynthSupported) window.speechSynthesis.cancel();
+                        handleFinishRoleplay();
+                      }}
+                      style={{ padding: '0.38rem 0.85rem', fontSize: '0.8rem' }}
+                    >
                       🏁 Finish &amp; Score
                     </button>
                   ) : null}
-                  <button type="button" className="ghost-button" onClick={() => setActiveRoleplay(null)} style={{ padding: '0.38rem 0.8rem', fontSize: '0.8rem' }}>
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    onClick={() => {
+                      stopVoiceCapture();
+                      if (speechSynthSupported) window.speechSynthesis.cancel();
+                      setActiveRoleplay(null);
+                    }}
+                    style={{ padding: '0.38rem 0.8rem', fontSize: '0.8rem' }}
+                  >
                     ← All Scenarios
                   </button>
                 </div>
@@ -1261,25 +1547,81 @@ export default function PitchTrainingPage() {
                       lineHeight: 1.45,
                     }}
                   >
-                    <strong style={{ fontSize: '0.74rem', display: 'block', marginBottom: '0.2rem', color: '#475569' }}>
-                      {m.role === 'executive' ? `🧑‍💼 ${activeRoleplay.executive_name}` : '🏢 AI Client'}
-                    </strong>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.6rem', marginBottom: '0.2rem' }}>
+                      <strong style={{ fontSize: '0.74rem', color: '#475569' }}>
+                        {m.role === 'executive' ? `🧑‍💼 ${activeRoleplay.executive_name}` : '🏢 AI Client'}
+                      </strong>
+                      {m.role === 'prospect' && speechSynthSupported ? (
+                        <button
+                          type="button"
+                          onClick={() => speakClientLine(m.text)}
+                          title="Play client audio"
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            cursor: 'pointer',
+                            fontSize: '0.74rem',
+                            color: '#15803d',
+                            padding: 0,
+                            fontWeight: 600,
+                          }}
+                        >
+                          🔊 Play
+                        </button>
+                      ) : null}
+                    </div>
                     {m.text}
                   </div>
                 ))}
               </div>
 
+              {rpVoiceNotice ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap', fontSize: '0.78rem', color: rpListening ? '#b91c1c' : '#475569', fontWeight: 500 }}>
+                  <span>{rpVoiceNotice}</span>
+                  {rpListening ? (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.74rem', color: '#334155' }}>
+                      Mic level:
+                      <span style={{ display: 'inline-block', width: '70px', height: '8px', background: '#e2e8f0', borderRadius: '999px', overflow: 'hidden' }}>
+                        <span style={{ display: 'block', width: `${Math.max(rpMicLevel, 4)}%`, height: '100%', background: rpMicLevel > 10 ? '#16a34a' : '#f59e0b', transition: 'width 0.1s ease' }} />
+                      </span>
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+
               {activeRoleplay.status === 'active' ? (
-                <form onSubmit={handleSendRoleplayMessage} style={{ display: 'flex', gap: '0.5rem' }}>
+                <form onSubmit={handleSendRoleplayMessage} style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    disabled={rpBusy || rpTranscribing}
+                    onClick={handleToggleMic}
+                    title={rpListening ? 'Stop recording and transcribe' : 'Record your reply using microphone'}
+                    style={{
+                      padding: '0.5rem 0.85rem',
+                      borderRadius: '8px',
+                      fontWeight: 600,
+                      fontSize: '0.84rem',
+                      cursor: 'pointer',
+                      border: rpListening ? '1px solid #ef4444' : '1px solid #cbd5e1',
+                      background: rpListening ? '#fee2e2' : '#f8fafc',
+                      color: rpListening ? '#b91c1c' : '#0f172a',
+                    }}
+                  >
+                    {rpTranscribing
+                      ? '⏳ Transcribing...'
+                      : rpListening
+                        ? `⏹ Stop (${rpRecordSec}s)`
+                        : '🎤 Speak'}
+                  </button>
                   <input
                     type="text"
-                    placeholder="Type your Hinglish / English pitch reply..."
+                    placeholder="Type or click 🎤 Speak for your Hinglish / English pitch reply..."
                     value={rpInput}
                     onChange={(e) => setRpInput(e.target.value)}
                     disabled={rpBusy}
-                    style={{ flex: 1, padding: '0.55rem 0.8rem', borderRadius: '8px', border: '1px solid #cbd5e1' }}
+                    style={{ flex: 1, minWidth: '220px', padding: '0.55rem 0.8rem', borderRadius: '8px', border: '1px solid #cbd5e1' }}
                   />
-                  <button type="submit" className="primary-button" disabled={rpBusy} style={{ padding: '0.5rem 1rem' }}>
+                  <button type="submit" className="primary-button" disabled={rpBusy || !rpInput.trim()} style={{ padding: '0.5rem 1rem' }}>
                     {rpBusy ? 'Thinking...' : 'Send'}
                   </button>
                 </form>

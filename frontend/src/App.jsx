@@ -3,7 +3,11 @@ import {
   ArrowLeft,
   ArrowUpRight,
   Briefcase,
+  CheckSquare,
+  ChevronLeft,
+  ChevronRight,
   LayoutDashboard,
+  LogOut,
   Mail,
   Megaphone,
   MessageCircleMore,
@@ -12,9 +16,14 @@ import {
   Settings,
   ShieldCheck,
   Sparkles,
+  UserCheck,
   Users,
 } from 'lucide-react';
 import PitchTrainingPage from './PitchTrainingPage.jsx';
+import ExecutivesDashboardPage from './ExecutivesDashboardPage.jsx';
+import TasksPage from './TasksPage.jsx';
+import LoginPage from './LoginPage.jsx';
+import { AuthProvider, useAuth } from './AuthContext.jsx';
 import { PaginationBar, usePagination } from './PaginationBar.jsx';
 import {
   BrowserRouter,
@@ -30,17 +39,39 @@ import {
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:4200';
 
-const navItems = [
-  { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
-  { to: '/calls', label: 'Calls', icon: Phone },
-  { to: '/platforms/whatsapp', label: 'WhatsApp', icon: MessageCircleMore },
-  { to: '/pitch-training', label: 'Pitch Training', icon: Sparkles },
-  { to: '/platforms/email', label: 'Email', icon: Mail },
-  { to: '/platforms/campaign', label: 'Campaigns', icon: Megaphone },
-  { to: '/zoho-crm', label: 'Zoho CRM', icon: Briefcase },
-  { to: '/zoho-accounts', label: 'Zoho Accounts', icon: ShieldCheck },
-  { to: '/lead-360', label: 'Lead 360', icon: Users },
-  { to: '/settings', label: 'Settings', icon: Settings },
+const navGroups = [
+  {
+    title: 'Overview',
+    items: [
+      { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
+      { to: '/tasks', label: 'Tasks', icon: CheckSquare },
+      { to: '/executives', label: 'Executives', icon: UserCheck, managerOnly: true },
+    ],
+  },
+  {
+    title: 'Channels',
+    items: [
+      { to: '/calls', label: 'Calls', icon: Phone },
+      { to: '/platforms/whatsapp', label: 'WhatsApp', icon: MessageCircleMore },
+      { to: '/platforms/email', label: 'Email', icon: Mail },
+      { to: '/platforms/campaign', label: 'Campaigns', icon: Megaphone, managerOnly: true },
+    ],
+  },
+  {
+    title: 'Intelligence',
+    items: [
+      { to: '/pitch-training', label: 'Pitch Training', icon: Sparkles },
+      { to: '/lead-360', label: 'Lead 360', icon: Users },
+    ],
+  },
+  {
+    title: 'CRM & System',
+    items: [
+      { to: '/zoho-crm', label: 'Zoho CRM', icon: Briefcase },
+      { to: '/zoho-accounts', label: 'Zoho Accounts', icon: ShieldCheck, managerOnly: true },
+      { to: '/settings', label: 'Settings', icon: Settings, managerOnly: true },
+    ],
+  },
 ];
 
 const platformCopy = {
@@ -188,12 +219,18 @@ function buildZohoUrl(record, settings) {
 }
 
 function pageTitle(pathname) {
+  if (pathname.startsWith('/executives')) return 'Executives';
   if (pathname.startsWith('/calls/')) return 'Call Detail';
   if (pathname.startsWith('/calls')) return 'Calls';
+  if (pathname.startsWith('/pitch-training')) return 'Pitch Training';
+  if (pathname.startsWith('/platforms/whatsapp')) return 'WhatsApp';
+  if (pathname.startsWith('/platforms/email')) return 'Executive Emails';
+  if (pathname.startsWith('/platforms/campaign')) return 'Campaigns';
   if (pathname.startsWith('/platforms/')) return 'Platform Feed';
   if (pathname.startsWith('/zoho-crm')) return 'Zoho CRM';
   if (pathname.startsWith('/zoho-accounts')) return 'Zoho Accounts';
   if (pathname.startsWith('/lead-360')) return 'Lead 360';
+  if (pathname.startsWith('/tasks')) return 'Tasks';
   if (pathname.startsWith('/leads/')) return 'Lead Detail';
   if (pathname.startsWith('/settings')) return 'Settings';
   return 'Dashboard';
@@ -201,35 +238,115 @@ function pageTitle(pathname) {
 
 function AppShell({ children, liveNotice }) {
   const location = useLocation();
+  const { user, isManager, logout } = useAuth();
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem('climeto_sidebar_collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  function toggleSidebar() {
+    setCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('climeto_sidebar_collapsed', String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }
+
+  const visibleNavGroups = useMemo(
+    () =>
+      navGroups
+        .map((g) => ({
+          ...g,
+          items: g.items.filter((item) => !item.managerOnly || isManager),
+        }))
+        .filter((g) => g.items.length > 0),
+    [isManager],
+  );
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand-block">
-          <div className="eyebrow">Climeto</div>
-          <h1>Call Intelligence Workspace</h1>
-          <p>Local-first cockpit for calls and follow-up channels.</p>
+    <div className={`app-shell${collapsed ? ' is-collapsed' : ''}`}>
+      <aside className={`sidebar${collapsed ? ' is-collapsed' : ''}`}>
+        <div className="brand-header">
+          <Link to="/" className="brand-mark-wrap" title="Climeto Sales Intelligence">
+            <span className="brand-logo">C</span>
+            {!collapsed ? (
+              <div className="brand-text">
+                <strong>Climeto</strong>
+                <span>Sales Intelligence</span>
+              </div>
+            ) : null}
+          </Link>
+          <button
+            type="button"
+            className="sidebar-toggle"
+            onClick={toggleSidebar}
+            title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          >
+            {collapsed ? <ChevronRight size={16} /> : <ChevronLeft size={16} />}
+          </button>
         </div>
 
-        <nav className="nav-list">
-          {navItems.map(({ to, label, icon: Icon, end }) => (
-            <NavLink
-              key={to}
-              to={to}
-              end={end}
-              className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
-            >
-              <Icon size={18} />
-              <span>{label}</span>
-            </NavLink>
+        <nav className="nav-groups">
+          {visibleNavGroups.map((group) => (
+            <div key={group.title} className="nav-group">
+              {!collapsed ? <div className="nav-group-label">{group.title}</div> : null}
+              <div className="nav-list">
+                {group.items.map(({ to, label, icon: Icon, end }) => (
+                  <NavLink
+                    key={to}
+                    to={to}
+                    end={end}
+                    title={collapsed ? label : undefined}
+                    className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
+                  >
+                    <Icon size={17} />
+                    {!collapsed ? <span>{label}</span> : null}
+                  </NavLink>
+                ))}
+              </div>
+            </div>
           ))}
         </nav>
-        <div className="sidebar-note">
-          <ShieldCheck size={18} />
-          <div>
-            <strong>Live-safe mode</strong>
-            <p>Running on local SQLite and seeded data. Live systems remain untouched.</p>
+
+        <div className="sidebar-footer" style={{ justifyContent: 'space-between' }} title={user ? `${user.name} (${user.role})` : 'Live Sync Active'}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
+            <span className="status-dot-live" />
+            {!collapsed ? (
+              <div style={{ minWidth: 0, lineHeight: 1.2 }}>
+                <div style={{ fontSize: '0.76rem', color: '#ffffff', fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {user?.name || 'Climeto User'}
+                </div>
+                <div style={{ fontSize: '0.67rem', color: '#94a3b8', textTransform: 'capitalize' }}>
+                  {user?.role || 'executive'}
+                </div>
+              </div>
+            ) : null}
           </div>
+          <button
+            type="button"
+            onClick={logout}
+            title="Sign out"
+            style={{
+              background: 'rgba(255,255,255,0.08)',
+              border: '1px solid rgba(255,255,255,0.12)',
+              color: '#cbd5e1',
+              borderRadius: '8px',
+              padding: '0.3rem',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <LogOut size={14} />
+          </button>
         </div>
       </aside>
 
@@ -620,15 +737,40 @@ function DashboardPage({ refreshKey }) {
   );
 }
 
+function formatPrettyPhone(raw = '') {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length === 10) return `+91 ${digits.slice(0, 5)} ${digits.slice(5)}`;
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return `+91 ${digits.slice(2, 7)} ${digits.slice(7)}`;
+  }
+  return raw || 'Phone not mapped';
+}
+
+function getInitials(name = '') {
+  const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'EX';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
 function CallsPage({ refreshKey }) {
+  const { isManager } = useAuth();
   const [search, setSearch] = useState('');
   const [stage, setStage] = useState('');
+  const [showNumbers, setShowNumbers] = useState(true);
   const callsState = useAsync(
     () => api(`/api/calls?search=${encodeURIComponent(search)}&stage=${encodeURIComponent(stage)}`),
     [search, stage, refreshKey],
   );
+  const connectedState = useAsync(
+    () => (isManager ? api('/api/calls/connected-numbers') : Promise.resolve(null)),
+    [isManager, refreshKey],
+  );
 
   const calls = callsState.data || [];
+  const connectedData = connectedState.data;
+  const connectedNumbers = connectedData?.numbers || [];
+  const totalConnectedCalls = connectedNumbers.reduce((sum, n) => sum + Number(n.call_count || 0), 0);
   const stages = Array.from(new Set(calls.map((item) => item.stage).filter(Boolean)));
   const callsPager = usePagination(calls, 10);
 
@@ -640,6 +782,135 @@ function CallsPage({ refreshKey }) {
           <p>As soon as a call ends, this list automatically refreshes to display the new entry.</p>
         </div>
       </div>
+
+      {isManager && connectedData ? (
+        <section className="card" style={{ padding: '1rem 1.2rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem', marginBottom: showNumbers ? '0.85rem' : 0 }}>
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                <strong style={{ fontSize: '0.98rem', color: '#0f172a' }}>
+                  📱 Connected Calling Numbers
+                </strong>
+                <span className="pill neutral" style={{ fontSize: '0.74rem', padding: '0.15rem 0.55rem' }}>
+                  {connectedData.total_connected || connectedNumbers.length} Devices
+                </span>
+                <span className="pill good" style={{ fontSize: '0.74rem', padding: '0.15rem 0.55rem' }}>
+                  🟢 {connectedData.active_today_count || 0} Active Today
+                </span>
+              </div>
+              <p style={{ margin: '0.2rem 0 0', fontSize: '0.8rem', color: '#64748b' }}>
+                Click any executive card to filter their calls below.
+              </p>
+            </div>
+            <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center', flexWrap: 'wrap' }}>
+              {search ? (
+                <button
+                  type="button"
+                  className="primary-button"
+                  onClick={() => setSearch('')}
+                  style={{ padding: '0.3rem 0.7rem', fontSize: '0.76rem' }}
+                >
+                  All Calls ({totalConnectedCalls})
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="ghost-button"
+                onClick={() => setShowNumbers((v) => !v)}
+                style={{ padding: '0.28rem 0.65rem', fontSize: '0.76rem' }}
+              >
+                {showNumbers ? 'Hide List' : 'Show List'}
+              </button>
+            </div>
+          </div>
+
+          {showNumbers ? (
+            connectedNumbers.length === 0 ? (
+              <div style={{ fontSize: '0.84rem', color: '#64748b' }}>No connected calling numbers synced yet.</div>
+            ) : (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(235px, 1fr))', gap: '0.7rem' }}>
+                {connectedNumbers.map((num) => {
+                  const isSelected = search && search.toLowerCase() === String(num.name || '').toLowerCase();
+                  const statusLabel = num.active_today
+                    ? 'Active Today'
+                    : num.call_count > 0
+                      ? 'Connected'
+                      : 'Ready';
+                  return (
+                    <button
+                      key={num.id}
+                      type="button"
+                      onClick={() => setSearch(isSelected ? '' : num.name)}
+                      style={{
+                        textAlign: 'left',
+                        padding: '0.75rem 0.9rem',
+                        borderRadius: '12px',
+                        cursor: 'pointer',
+                        border: isSelected ? '1.5px solid #2563eb' : '1px solid #e2e8f0',
+                        background: isSelected ? '#eff6ff' : '#ffffff',
+                        boxShadow: isSelected
+                          ? '0 4px 12px rgba(37, 99, 235, 0.12)'
+                          : '0 1px 3px rgba(15, 23, 42, 0.04)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '0.45rem',
+                        transition: 'border-color 0.15s ease, box-shadow 0.15s ease',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', minWidth: 0 }}>
+                          <span
+                            style={{
+                              width: '32px',
+                              height: '32px',
+                              borderRadius: '999px',
+                              background: num.active_today ? '#dcfce7' : '#f1f5f9',
+                              color: num.active_today ? '#166534' : '#334155',
+                              border: `1.5px solid ${num.active_today ? '#22c55e' : '#cbd5e1'}`,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              fontSize: '0.74rem',
+                              fontWeight: 700,
+                              flexShrink: 0,
+                            }}
+                          >
+                            {getInitials(num.name)}
+                          </span>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 700, fontSize: '0.88rem', color: '#0f172a', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              {num.name}
+                            </div>
+                            <div style={{ fontSize: '0.76rem', color: '#475569', fontWeight: 500 }}>
+                              {formatPrettyPhone(num.phone)}
+                            </div>
+                          </div>
+                        </div>
+                        <span
+                          className={`pill ${isSelected ? 'good' : num.call_count > 0 ? 'neutral' : 'mid'}`}
+                          style={{ padding: '0.14rem 0.5rem', fontSize: '0.72rem', flexShrink: 0 }}
+                        >
+                          {isSelected ? `✓ ${num.call_count}` : `${num.call_count} calls`}
+                        </span>
+                      </div>
+
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '0.35rem', borderTop: '1px solid #f1f5f9', fontSize: '0.72rem', color: '#64748b' }}>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem', fontWeight: 600, color: num.active_today ? '#15803d' : '#64748b' }}>
+                          <span style={{ width: '6px', height: '6px', borderRadius: '999px', background: num.active_today ? '#16a34a' : '#94a3b8' }} />
+                          {statusLabel}
+                        </span>
+                        <span>
+                          {num.last_call_at ? formatDateTime(num.last_call_at) : 'Waiting for calls'}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )
+          ) : null}
+        </section>
+      ) : null}
 
       <div className="card filter-bar">
         <div className="search-box">
@@ -886,10 +1157,55 @@ function CallDetailPage({ refreshKey }) {
   );
 }
 
+function isPhoneDisplay(val = '') {
+  const s = String(val || '').trim();
+  if (!s) return true;
+  return /^\d{7,16}$/.test(s.replace(/[\s\-()+]/g, ''));
+}
+
 function Lead360Page({ refreshKey }) {
-  const leadsState = useAsync(() => api('/api/leads'), [refreshKey]);
+  const [localRefresh, setLocalRefresh] = useState(0);
+  const [search, setSearch] = useState('');
+  const [resolving, setResolving] = useState(false);
+  const [resolveMsg, setResolveMsg] = useState('');
+
+  const leadsState = useAsync(() => api('/api/leads'), [refreshKey, localRefresh]);
   const leads = leadsState.data || [];
-  const leadsPager = usePagination(leads, 12);
+
+  const filteredLeads = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return leads;
+    return leads.filter((l) =>
+      `${l.client_name || ''} ${l.company || ''} ${l.client_phone || ''} ${l.email || ''} ${l.stage || ''}`
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [leads, search]);
+
+  const leadsPager = usePagination(filteredLeads, 12);
+
+  async function handleAutoMatchZoho() {
+    try {
+      setResolving(true);
+      setResolveMsg('');
+      const res = await fetch(`${API_BASE}/api/leads/resolve-names`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limit: 35 }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) throw new Error(json.message || 'Auto-match failed');
+      const d = json.data || {};
+      setResolveMsg(
+        `Matched ${d.linked || 0} lead(s) with Zoho CRM and merged ${d.merged || 0} duplicate(s) (checked ${d.checked || 0} numbers).`,
+      );
+      setLocalRefresh((v) => v + 1);
+    } catch (err) {
+      setResolveMsg(`Auto-match error: ${err.message}`);
+    } finally {
+      setResolving(false);
+    }
+  }
 
   return (
     <section className="page-stack">
@@ -897,29 +1213,95 @@ function Lead360Page({ refreshKey }) {
         <div className="section-head">
           <div>
             <h3>Merged Lead Story</h3>
-            <p>Calls stay in their own tab, while the unified lead timeline is merged here.</p>
+            <p>Unified client profiles with Name, Mobile Number, Zoho CRM link, and cross-channel history.</p>
+          </div>
+          <div className="row-actions">
+            <button
+              type="button"
+              className="primary-button"
+              disabled={resolving}
+              onClick={handleAutoMatchZoho}
+              style={{ padding: '0.42rem 0.9rem', fontSize: '0.82rem' }}
+            >
+              {resolving ? '⏳ Matching with Zoho...' : '🔗 Auto-Match Names with Zoho'}
+            </button>
+          </div>
+        </div>
+
+        {resolveMsg ? (
+          <div className="status-card" style={{ marginBottom: '0.85rem', fontSize: '0.84rem' }}>
+            {resolveMsg}
+          </div>
+        ) : null}
+
+        <div className="filter-bar" style={{ padding: '0.65rem 0', borderTop: '1px solid #eef2f8', marginBottom: '0.5rem' }}>
+          <div className="search-box">
+            <Search size={16} />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search by client name, company, mobile number, or stage..."
+            />
           </div>
         </div>
 
         {leadsState.loading ? <LoadingBlock label="Loading leads..." /> : null}
         {leadsState.error ? <ErrorCard message={leadsState.error} /> : null}
+        {!leadsState.loading && filteredLeads.length === 0 ? (
+          <EmptyBlock label="No matching leads found." />
+        ) : null}
 
         <div className="stack-list">
-          {leadsPager.pageItems.map((lead) => (
-            <Link key={lead.id} className="list-row" to={`/leads/${lead.id}`}>
-              <div>
-                <strong>{lead.client_name}</strong>
-                <p>{lead.client_phone}</p>
-              </div>
-              <div>
-                <strong>{lead.stage}</strong>
-                <p>{lead.latest_summary}</p>
-              </div>
-              <div className="meta-align">
-                {lead.call_count} call{lead.call_count === 1 ? '' : 's'}
-              </div>
-            </Link>
-          ))}
+          {leadsPager.pageItems.map((lead) => {
+            const resolvedName = !isPhoneDisplay(lead.client_name)
+              ? lead.client_name
+              : !isPhoneDisplay(lead.company)
+                ? lead.company
+                : '';
+            const unnamed = !resolvedName;
+            const hasCompany = lead.company && !isPhoneDisplay(lead.company) && lead.company !== resolvedName;
+            return (
+              <Link key={lead.id} className="list-row" to={`/leads/${lead.id}`}>
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                    <strong>{unnamed ? 'Unnamed Contact' : resolvedName}</strong>
+                    {unnamed ? (
+                      <span className="pill mid" style={{ padding: '0.12rem 0.48rem', fontSize: '0.7rem' }}>
+                        Add Name
+                      </span>
+                    ) : null}
+                  </div>
+                  <p style={{ marginTop: '0.2rem', fontWeight: 500, color: '#334155' }}>
+                    📞 {lead.client_phone || 'No phone'}
+                  </p>
+                  {hasCompany ? (
+                    <p className="muted-line" style={{ fontSize: '0.78rem' }}>
+                      🏢 {lead.company}
+                    </p>
+                  ) : null}
+                </div>
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap', marginBottom: '0.25rem' }}>
+                    <span className="pill neutral" style={{ padding: '0.15rem 0.55rem', fontSize: '0.74rem' }}>
+                      {lead.stage || 'Contacted'}
+                    </span>
+                    {lead.zoho_url ? (
+                      <span className="pill good" style={{ padding: '0.15rem 0.55rem', fontSize: '0.72rem' }}>
+                        Zoho Linked
+                      </span>
+                    ) : null}
+                  </div>
+                  <p>{lead.latest_summary}</p>
+                </div>
+                <div className="meta-align">
+                  <div>{lead.call_count || 0} call{lead.call_count === 1 ? '' : 's'}</div>
+                  <div style={{ fontSize: '0.76rem', color: '#047857', marginTop: '0.15rem' }}>
+                    {lead.whatsapp_count || 0} WhatsApp
+                  </div>
+                </div>
+              </Link>
+            );
+          })}
         </div>
 
         <PaginationBar
@@ -1372,95 +1754,496 @@ function ZohoAccountsPage({ refreshKey }) {
 
 function LeadDetailPage({ refreshKey }) {
   const { leadId } = useParams();
-  const leadState = useAsync(() => api(`/api/leads/${leadId}`), [leadId, refreshKey]);
+  const [localRefresh, setLocalRefresh] = useState(0);
+  const leadState = useAsync(() => api(`/api/leads/${leadId}`), [leadId, refreshKey, localRefresh]);
   const settingsState = useAsync(() => api('/api/settings/zoho'), []);
+  const [activeTab, setActiveTab] = useState('all'); // all | whatsapp | calls | other
+  const [suggesting, setSuggesting] = useState(false);
+  const [aiSuggestion, setAiSuggestion] = useState(null);
+  const [copiedReply, setCopiedReply] = useState(false);
+  const [editingLead, setEditingLead] = useState(false);
+  const [editName, setEditName] = useState('');
+  const [editCompany, setEditCompany] = useState('');
+  const [editEmail, setEditEmail] = useState('');
+  const [editStage, setEditStage] = useState('Contacted');
+  const [editHotness, setEditHotness] = useState('warm');
+  const [savingLead, setSavingLead] = useState(false);
+
   const data = leadState.data;
   const lead = data?.lead;
   const zohoUrl = buildZohoUrl(lead, settingsState.data);
+  const leadCalls = data?.calls || [];
+  const leadTimeline = data?.timeline || [];
+
+  const waEvents = useMemo(
+    () => leadTimeline.filter((i) => String(i.platform || '').toLowerCase() === 'whatsapp'),
+    [leadTimeline],
+  );
+  const otherEvents = useMemo(
+    () =>
+      leadTimeline.filter((i) => {
+        const p = String(i.platform || '').toLowerCase();
+        return p !== 'whatsapp' && p !== 'call';
+      }),
+    [leadTimeline],
+  );
+
+  const visibleTimeline = useMemo(() => {
+    if (activeTab === 'whatsapp') return waEvents;
+    if (activeTab === 'other') return otherEvents;
+    return leadTimeline;
+  }, [activeTab, leadTimeline, waEvents, otherEvents]);
+
+  const callsPager = usePagination(leadCalls, 6);
+  const timelinePager = usePagination(visibleTimeline, 10);
+
+  async function handleSuggestReply() {
+    if (!lead?.id) return;
+    try {
+      setSuggesting(true);
+      const res = await fetch(`${API_BASE}/api/training/suggest-reply/${lead.id}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel: 'whatsapp' }),
+      });
+      const json = await res.json();
+      if (json.success && json.data) {
+        setAiSuggestion(json.data);
+      }
+    } catch {
+      // Ignore transient error
+    } finally {
+      setSuggesting(false);
+    }
+  }
+
+  function handleCopySuggestion(text) {
+    if (!text) return;
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedReply(true);
+    setTimeout(() => setCopiedReply(false), 1800);
+  }
+
+  function openEditLead() {
+    if (!lead) return;
+    setEditName(isPhoneDisplay(lead.client_name) ? '' : lead.client_name || '');
+    setEditCompany(isPhoneDisplay(lead.company) ? '' : lead.company || '');
+    setEditEmail(lead.email || '');
+    setEditStage(lead.stage || 'Contacted');
+    setEditHotness(lead.hotness || 'warm');
+    setEditingLead(true);
+  }
+
+  async function handleSaveLeadProfile(e) {
+    e.preventDefault();
+    if (!lead?.id) return;
+    try {
+      setSavingLead(true);
+      const res = await fetch(`${API_BASE}/api/leads/${lead.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_name: editName.trim() || editCompany.trim() || lead.client_name,
+          company: editCompany.trim(),
+          email: editEmail.trim(),
+          stage: editStage,
+          hotness: editHotness,
+        }),
+      });
+      if (res.ok) {
+        setEditingLead(false);
+        setLocalRefresh((v) => v + 1);
+      }
+    } finally {
+      setSavingLead(false);
+    }
+  }
 
   return (
-    <section className="page-stack">
+    <section className="page-stack" style={{ gap: '1rem' }}>
+      <div>
+        <Link className="text-link" to="/lead-360" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.86rem' }}>
+          <ArrowLeft size={15} /> Back to Lead 360
+        </Link>
+      </div>
+
       {leadState.loading ? <LoadingBlock label="Loading lead detail..." /> : null}
       {leadState.error ? <ErrorCard message={leadState.error} /> : null}
 
       {lead ? (
         <>
+          {/* TOP LEAD PROFILE HEADER CARD */}
           <section className="card">
-            <div className="section-head">
-              <div>
-                <div className="eyebrow">Lead 360</div>
-                <h3>{lead.client_name}</h3>
-                <p>{lead.company}</p>
+            <div className="section-head" style={{ marginBottom: '1rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem' }}>
+                <div
+                  style={{
+                    width: '46px',
+                    height: '46px',
+                    borderRadius: '14px',
+                    background: '#0f172a',
+                    color: '#ffffff',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    fontWeight: 700,
+                    fontSize: '1rem',
+                    flexShrink: 0,
+                  }}
+                >
+                  {String(lead.client_name || 'L').replace(/^\+/, '').slice(0, 2).toUpperCase()}
+                </div>
+                <div>
+                  <div className="eyebrow">Lead 360 Profile</div>
+                  <h3 style={{ margin: '0.1rem 0 0.2rem 0' }}>
+                    {!isPhoneDisplay(lead.client_name)
+                      ? lead.client_name
+                      : !isPhoneDisplay(lead.company)
+                        ? lead.company
+                        : lead.client_name}
+                  </h3>
+                  <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center', fontSize: '0.82rem', color: '#475569' }}>
+                    {lead.company && !isPhoneDisplay(lead.company) && lead.company !== lead.client_name ? <span>🏢 {lead.company}</span> : null}
+                    {lead.client_phone ? <span>📞 {lead.client_phone}</span> : null}
+                    {lead.email ? <span>📧 {lead.email}</span> : null}
+                  </div>
+                </div>
               </div>
+
               <div className="hero-badges">
-                <span className="pill neutral">{lead.stage}</span>
-                <span className="pill neutral">{lead.hotness}</span>
+                <span className="pill neutral">{lead.stage || 'Contacted'}</span>
+                <span className={`pill ${lead.hotness === 'hot' ? 'good' : 'neutral'}`} style={{ textTransform: 'capitalize' }}>
+                  {lead.hotness || 'warm'}
+                </span>
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={openEditLead}
+                  style={{ padding: '0.4rem 0.85rem', fontSize: '0.82rem', fontWeight: 600 }}
+                >
+                  ✏️ Edit Name &amp; Details
+                </button>
+                <button
+                  type="button"
+                  className="ghost-button"
+                  disabled={suggesting}
+                  onClick={handleSuggestReply}
+                  style={{ padding: '0.4rem 0.85rem', fontSize: '0.82rem', fontWeight: 600 }}
+                >
+                  {suggesting ? '⏳ Generating...' : '✨ Suggest Next Reply'}
+                </button>
                 {zohoUrl ? (
-                  <a className="primary-button" href={zohoUrl} target="_blank" rel="noreferrer">
+                  <a className="primary-button" href={zohoUrl} target="_blank" rel="noreferrer" style={{ padding: '0.4rem 0.85rem', fontSize: '0.82rem' }}>
                     Open in Zoho CRM
-                    <ArrowUpRight size={16} />
+                    <ArrowUpRight size={15} />
                   </a>
-                ) : (
-                  <span className="pill neutral">Zoho pending</span>
-                )}
+                ) : null}
               </div>
             </div>
 
-            <div className="detail-grid">
-              <InfoCard title="Phone" value={lead.client_phone} />
-              <InfoCard title="Email" value={lead.email} />
-              <InfoCard title="Last summary" value={lead.latest_summary} />
-              <InfoCard title="Important" value={formatImportantPoint(lead.next_action)} />
+            {editingLead ? (
+              <form
+                onSubmit={handleSaveLeadProfile}
+                style={{
+                  marginBottom: '1rem',
+                  padding: '0.9rem 1rem',
+                  borderRadius: '12px',
+                  background: '#f8fafc',
+                  border: '1px solid #cbd5e1',
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+                  gap: '0.65rem',
+                  alignItems: 'end',
+                }}
+              >
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.73rem', fontWeight: 700, color: '#475569', marginBottom: '0.25rem' }}>
+                    Client Name
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Saurabh Jindal"
+                    value={editName}
+                    onChange={(e) => setEditName(e.target.value)}
+                    style={{ width: '100%', padding: '0.45rem 0.65rem', borderRadius: '8px', border: '1px solid #cbd5e1' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.73rem', fontWeight: 700, color: '#475569', marginBottom: '0.25rem' }}>
+                    Company
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Jindal Plastics Pvt Ltd"
+                    value={editCompany}
+                    onChange={(e) => setEditCompany(e.target.value)}
+                    style={{ width: '100%', padding: '0.45rem 0.65rem', borderRadius: '8px', border: '1px solid #cbd5e1' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.73rem', fontWeight: 700, color: '#475569', marginBottom: '0.25rem' }}>
+                    Email
+                  </label>
+                  <input
+                    type="email"
+                    placeholder="client@company.com"
+                    value={editEmail}
+                    onChange={(e) => setEditEmail(e.target.value)}
+                    style={{ width: '100%', padding: '0.45rem 0.65rem', borderRadius: '8px', border: '1px solid #cbd5e1' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.73rem', fontWeight: 700, color: '#475569', marginBottom: '0.25rem' }}>
+                    Stage
+                  </label>
+                  <select
+                    value={editStage}
+                    onChange={(e) => setEditStage(e.target.value)}
+                    style={{ width: '100%', padding: '0.45rem 0.65rem', borderRadius: '8px', border: '1px solid #cbd5e1', background: '#fff' }}
+                  >
+                    <option value="Contacted">Contacted</option>
+                    <option value="Discovery">Discovery</option>
+                    <option value="Qualified">Qualified</option>
+                    <option value="Proposal">Proposal</option>
+                    <option value="Negotiation">Negotiation</option>
+                    <option value="Customer / Contact">Customer / Contact</option>
+                    <option value="Lost">Lost</option>
+                  </select>
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.73rem', fontWeight: 700, color: '#475569', marginBottom: '0.25rem' }}>
+                    Priority
+                  </label>
+                  <select
+                    value={editHotness}
+                    onChange={(e) => setEditHotness(e.target.value)}
+                    style={{ width: '100%', padding: '0.45rem 0.65rem', borderRadius: '8px', border: '1px solid #cbd5e1', background: '#fff' }}
+                  >
+                    <option value="hot">Hot</option>
+                    <option value="warm">Warm</option>
+                    <option value="cold">Cold</option>
+                  </select>
+                </div>
+                <div style={{ display: 'flex', gap: '0.45rem' }}>
+                  <button type="submit" className="primary-button" disabled={savingLead} style={{ padding: '0.45rem 0.85rem', fontSize: '0.8rem' }}>
+                    {savingLead ? 'Saving...' : 'Save'}
+                  </button>
+                  <button type="button" className="ghost-button" onClick={() => setEditingLead(false)} style={{ padding: '0.45rem 0.75rem', fontSize: '0.8rem' }}>
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            ) : null}
+
+            {/* SUMMARY & NEXT ACTION STRIP */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '0.75rem' }}>
+              <div style={{ padding: '0.8rem 1rem', borderRadius: '12px', background: '#f8fafc', border: '1px solid #e2e8f0' }}>
+                <div style={{ fontSize: '0.73rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', marginBottom: '0.25rem' }}>
+                  Latest Summary
+                </div>
+                <div style={{ fontSize: '0.86rem', color: '#0f172a', lineHeight: 1.45 }}>
+                  {lead.latest_summary || 'No summary captured yet.'}
+                </div>
+              </div>
+              <div style={{ padding: '0.8rem 1rem', borderRadius: '12px', background: '#f8fafc', border: '1px solid #e2e8f0' }}>
+                <div style={{ fontSize: '0.73rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', marginBottom: '0.25rem' }}>
+                  Next Recommended Action
+                </div>
+                <div style={{ fontSize: '0.86rem', color: '#0f172a', lineHeight: 1.45 }}>
+                  {formatImportantPoint(lead.next_action)}
+                </div>
+              </div>
             </div>
+
+            {aiSuggestion ? (
+              <div
+                style={{
+                  marginTop: '0.85rem',
+                  padding: '0.9rem 1rem',
+                  borderRadius: '12px',
+                  background: '#eff6ff',
+                  border: '1px solid #bfdbfe',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.4rem',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+                  <strong style={{ color: '#1e40af', fontSize: '0.84rem' }}>✨ AI Suggested Next WhatsApp Reply</strong>
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    onClick={() => handleCopySuggestion(aiSuggestion.suggested_message)}
+                    style={{ padding: '0.25rem 0.65rem', fontSize: '0.76rem' }}
+                  >
+                    {copiedReply ? '✅ Copied' : '📋 Copy'}
+                  </button>
+                </div>
+                <p style={{ margin: 0, fontSize: '0.88rem', color: '#0f172a', lineHeight: 1.5 }}>
+                  {aiSuggestion.suggested_message}
+                </p>
+                {aiSuggestion.pitch_angle ? (
+                  <div style={{ fontSize: '0.78rem', color: '#1e3a8a' }}>
+                    <strong>Strategy:</strong> {aiSuggestion.pitch_angle}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
           </section>
 
-          <div className="two-column">
-            <section className="card">
-              <div className="section-head">
-                <div>
-                  <h3>Calls</h3>
-                  <p>Recent calls associated with this lead.</p>
-                </div>
+          {/* FULL-WIDTH TABBED ACTIVITY TIMELINE (NO EMPTY SPLIT COLUMNS) */}
+          <section className="card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '1rem' }}>
+              <div>
+                <h3 style={{ margin: '0 0 0.2rem 0' }}>Unified Lead History</h3>
+                <p style={{ margin: 0, fontSize: '0.84rem', color: '#64748b' }}>
+                  Switch tabs to inspect Calls, WhatsApp chats, or all cross-channel activity cleanly.
+                </p>
               </div>
-              <div className="stack-list compact">
-                {data.calls.map((call) => (
-                  <Link key={call.id} className="list-row" to={`/calls/${call.id}`}>
-                    <div>
-                      <strong>{formatDateTime(call.created_at)}</strong>
-                      <p>{call.executive_name}</p>
-                    </div>
-                    <div>
-                      <strong>{call.promise}</strong>
-                      <p>{call.summary}</p>
-                    </div>
-                  </Link>
-                ))}
-              </div>
-            </section>
 
-            <section className="card">
-              <div className="section-head">
-                <div>
-                  <h3>Activity Timeline</h3>
-                  <p>All source events mapped into one lead timeline.</p>
-                </div>
-              </div>
-              <div className="stack-list compact">
-                {data.timeline.map((item) => (
-                  <div key={item.id} className="list-row">
-                    <div>
-                      <strong className="capitalize">{item.platform}</strong>
-                      <p>{formatDateTime(item.created_at)}</p>
-                    </div>
-                    <div>
-                      <strong>{item.title}</strong>
-                      <p>{item.detail}</p>
-                    </div>
-                  </div>
+              <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                {[
+                  { id: 'all', label: `All Activity (${leadTimeline.length})` },
+                  { id: 'whatsapp', label: `💬 WhatsApp (${waEvents.length})` },
+                  { id: 'calls', label: `📞 Calls (${leadCalls.length})` },
+                  { id: 'other', label: `📧 Email & Campaigns (${otherEvents.length})` },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id)}
+                    style={{
+                      padding: '0.38rem 0.8rem',
+                      borderRadius: '999px',
+                      fontSize: '0.8rem',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      border: activeTab === tab.id ? '1px solid #2563eb' : '1px solid #cbd5e1',
+                      background: activeTab === tab.id ? '#2563eb' : '#ffffff',
+                      color: activeTab === tab.id ? '#ffffff' : '#334155',
+                    }}
+                  >
+                    {tab.label}
+                  </button>
                 ))}
               </div>
-            </section>
-          </div>
+            </div>
+
+            {activeTab === 'calls' ? (
+              <>
+                {leadCalls.length === 0 ? <EmptyBlock label="No calls recorded for this lead yet." /> : null}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                  {callsPager.pageItems.map((call) => (
+                    <Link
+                      key={call.id}
+                      to={`/calls/${call.id}`}
+                      style={{
+                        textDecoration: 'none',
+                        padding: '0.85rem 1rem',
+                        borderRadius: '12px',
+                        border: '1px solid #e2e8f0',
+                        borderLeft: '4px solid #6366f1',
+                        background: '#f8fafc',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '0.3rem',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+                          <span className="pill neutral" style={{ padding: '0.15rem 0.55rem', fontSize: '0.74rem' }}>📞 Call</span>
+                          <strong style={{ color: '#0f172a', fontSize: '0.9rem' }}>{call.executive_name}</strong>
+                          {call.duration_seconds ? (
+                            <span style={{ fontSize: '0.76rem', color: '#64748b' }}>⏱ {formatDuration(call.duration_seconds)}</span>
+                          ) : null}
+                        </span>
+                        <span style={{ fontSize: '0.76rem', color: '#64748b' }}>{formatDateTime(call.created_at)}</span>
+                      </div>
+                      <p style={{ margin: 0, fontSize: '0.85rem', color: '#334155', lineHeight: 1.45 }}>
+                        {call.summary || call.promise || 'Open call detail to view full transcript.'}
+                      </p>
+                    </Link>
+                  ))}
+                </div>
+                <PaginationBar
+                  page={callsPager.page}
+                  pageSize={callsPager.pageSize}
+                  totalItems={callsPager.totalItems}
+                  totalPages={callsPager.totalPages}
+                  onPageChange={callsPager.setPage}
+                  onPageSizeChange={callsPager.setPageSize}
+                  pageSizeOptions={[6, 12, 25]}
+                />
+              </>
+            ) : (
+              <>
+                {visibleTimeline.length === 0 ? <EmptyBlock label="No activity in this category yet." /> : null}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                  {timelinePager.pageItems.map((item) => {
+                    const p = String(item.platform || '').toLowerCase();
+                    const titleStr = String(item.title || '');
+                    const isIncomingWa = p === 'whatsapp' && titleStr.toLowerCase().includes('received');
+                    const isOutgoingWa = p === 'whatsapp' && !isIncomingWa;
+                    const borderColor = isIncomingWa
+                      ? '#10b981'
+                      : isOutgoingWa
+                        ? '#3b82f6'
+                        : p === 'call'
+                          ? '#6366f1'
+                          : '#f59e0b';
+                    const badgeLabel = isIncomingWa
+                      ? '💬 Received'
+                      : isOutgoingWa
+                        ? '📤 Sent'
+                        : p === 'call'
+                          ? '📞 Call'
+                          : `📌 ${item.platform}`;
+                    const badgeTone = isIncomingWa ? 'good' : 'neutral';
+
+                    return (
+                      <div
+                        key={item.id}
+                        style={{
+                          padding: '0.8rem 1rem',
+                          borderRadius: '12px',
+                          border: '1px solid #e2e8f0',
+                          borderLeft: `4px solid ${borderColor}`,
+                          background: isIncomingWa ? '#f0fdf4' : '#f8fafc',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '0.3rem',
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                            <span className={`pill ${badgeTone}`} style={{ padding: '0.15rem 0.55rem', fontSize: '0.73rem' }}>
+                              {badgeLabel}
+                            </span>
+                            <strong style={{ color: '#0f172a', fontSize: '0.86rem' }}>{titleStr}</strong>
+                          </span>
+                          <span style={{ fontSize: '0.75rem', color: '#64748b', whiteSpace: 'nowrap' }}>
+                            {formatDateTime(item.created_at)}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: '0.88rem', color: '#1e293b', lineHeight: 1.5, overflowWrap: 'anywhere' }}>
+                          {cleanPreviewText(item.detail)}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <PaginationBar
+                  page={timelinePager.page}
+                  pageSize={timelinePager.pageSize}
+                  totalItems={timelinePager.totalItems}
+                  totalPages={timelinePager.totalPages}
+                  onPageChange={timelinePager.setPage}
+                  onPageSizeChange={timelinePager.setPageSize}
+                  pageSizeOptions={[10, 20, 50]}
+                />
+              </>
+            )}
+          </section>
         </>
       ) : null}
     </section>
@@ -1639,6 +2422,7 @@ function CampaignsFeedPage() {
 }
 
 function ZohoEmailsPage() {
+  const { isManager } = useAuth();
   const [emails, setEmails] = useState([]);
   const [stats, setStats] = useState({ total: 0, outbound: 0, inbound: 0, activeExecutives: 0, executives: [] });
   const [authStatus, setAuthStatus] = useState({});
@@ -1846,7 +2630,8 @@ function ZohoEmailsPage() {
           </div>
         </div>
 
-        {/* TRACKED EXECUTIVES CUSTOMIZER */}
+        {/* TRACKED EXECUTIVES CUSTOMIZER (Managers/Admins only) */}
+        {isManager ? (
         <div
           style={{
             padding: '0.85rem 1rem',
@@ -1946,6 +2731,7 @@ function ZohoEmailsPage() {
             </form>
           </div>
         </div>
+        ) : null}
 
         {/* FILTER BAR */}
         <div className="filter-bar" style={{ padding: '0.75rem 0', borderTop: '1px solid #eef2f8' }}>
@@ -1958,14 +2744,16 @@ function ZohoEmailsPage() {
             />
           </div>
 
-          <select value={selectedExec} onChange={(e) => setSelectedExec(e.target.value)}>
-            <option value="">All Executives</option>
-            {(stats.executives || []).map((ex) => (
-              <option key={ex.executive_email} value={ex.executive_email}>
-                {ex.executive_name} ({ex.email_count})
-              </option>
-            ))}
-          </select>
+          {isManager ? (
+            <select value={selectedExec} onChange={(e) => setSelectedExec(e.target.value)}>
+              <option value="">All Executives</option>
+              {(stats.executives || []).map((ex) => (
+                <option key={ex.executive_email} value={ex.executive_email}>
+                  {ex.executive_name} ({ex.email_count})
+                </option>
+              ))}
+            </select>
+          ) : null}
 
           <select value={selectedDirection} onChange={(e) => setSelectedDirection(e.target.value)}>
             <option value="">All Directions</option>
@@ -2057,6 +2845,7 @@ function ZohoEmailsPage() {
 }
 
 function WhatsAppFeedPage({ refreshKey }) {
+  const { isManager } = useAuth();
   const [messages, setMessages] = useState([]);
   const waPager = usePagination(messages, 12);
   const [stats, setStats] = useState({
@@ -2264,7 +3053,7 @@ function WhatsAppFeedPage({ refreshKey }) {
               onClick={() => setShowModal(true)}
               style={{ padding: '0.35rem 0.8rem', fontSize: '0.82rem' }}
             >
-              🔗 Link Executive Device (Server QR)
+              {isManager ? '🔗 Link Executive Device (Server QR)' : '🔗 Link My WhatsApp'}
             </button>
           </div>
         </div>
@@ -2326,7 +3115,7 @@ function WhatsAppFeedPage({ refreshKey }) {
             </button>
           </div>
 
-          {stats.by_executive?.length > 1 ? (
+          {isManager && stats.by_executive?.length > 1 ? (
             <select
               value={selectedExec}
               onChange={(e) => setSelectedExec(e.target.value)}
@@ -2391,7 +3180,7 @@ function WhatsAppFeedPage({ refreshKey }) {
                   ) : null}
                 </div>
                 <p style={{ margin: '0.15rem 0', color: 'var(--color-text-secondary)', fontSize: '0.84rem' }}>
-                  📱 Phone: <strong>{item.client_phone}</strong> | Executive: <strong>{item.executive_name}</strong> {item.device_id ? `(${item.device_id})` : ''}
+                  📱 Phone: <strong>{item.client_phone}</strong> | Executive: <strong>{item.executive_name}</strong>
                 </p>
                 <div
                   style={{
@@ -2457,9 +3246,11 @@ function WhatsAppFeedPage({ refreshKey }) {
               <div className="section-head" style={{ marginBottom: '1rem' }}>
                 <div>
                   <div className="eyebrow">Multi-Device Server Bridge</div>
-                  <h3>Link Sales Executive WhatsApp</h3>
+                  <h3>{isManager ? 'Link Sales Executive WhatsApp' : 'Link Your WhatsApp Device'}</h3>
                   <p>
-                    Connects directly to the cloud backend. Captures both <strong>incoming</strong> and <strong>outgoing</strong> lead chats reliably.
+                    {isManager
+                      ? <>Connects directly to the cloud backend. Captures both <strong>incoming</strong> and <strong>outgoing</strong> lead chats reliably.</>
+                      : <>Connect your work WhatsApp via QR scan. Only your own WhatsApp device status is visible here.</>}
                   </p>
                 </div>
                 <button
@@ -2482,6 +3273,7 @@ function WhatsAppFeedPage({ refreshKey }) {
                 </div>
               ) : null}
 
+              {isManager ? (
               <form
                 onSubmit={handleAddExecutive}
                 style={{
@@ -2546,6 +3338,7 @@ function WhatsAppFeedPage({ refreshKey }) {
                   </button>
                 </div>
               </form>
+              ) : null}
 
               {linkingExecId && !linkingQr ? (
                 <div
@@ -2646,15 +3439,17 @@ function WhatsAppFeedPage({ refreshKey }) {
                           >
                             {linkingExecId === sess.executiveId ? 'Regenerate QR' : 'Link Phone'}
                           </button>
-                          <button
-                            type="button"
-                            className="ghost-button"
-                            onClick={() => handleRemoveExecutive(sess.executiveId, sess.executiveName)}
-                            title="Remove executive"
-                            style={{ padding: '0.3rem 0.5rem', fontSize: '0.78rem', color: '#ef4444' }}
-                          >
-                            ✕
-                          </button>
+                          {isManager ? (
+                            <button
+                              type="button"
+                              className="ghost-button"
+                              onClick={() => handleRemoveExecutive(sess.executiveId, sess.executiveName)}
+                              title="Remove executive"
+                              style={{ padding: '0.3rem 0.5rem', fontSize: '0.78rem', color: '#ef4444' }}
+                            >
+                              ✕
+                            </button>
+                          ) : null}
                         </>
                       )}
                     </div>
@@ -2986,21 +3781,45 @@ function useRealtimeUpdates() {
 }
 
 function WorkspaceRoutes() {
+  const { user, loading, isManager } = useAuth();
   const { refreshKey, liveNotice } = useRealtimeUpdates();
+
+  if (loading) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#0c1423', color: '#eef4ff', fontSize: '0.95rem' }}>
+        Loading Climeto Workspace...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <LoginPage />;
+  }
 
   return (
     <AppShell liveNotice={liveNotice}>
       <Routes>
         <Route path="/" element={<DashboardPage refreshKey={refreshKey} />} />
+        <Route path="/tasks" element={<TasksPage refreshKey={refreshKey} />} />
+        <Route
+          path="/executives"
+          element={isManager ? <ExecutivesDashboardPage refreshKey={refreshKey} /> : <Navigate to="/" replace />}
+        />
         <Route path="/calls" element={<CallsPage refreshKey={refreshKey} />} />
         <Route path="/calls/:callId" element={<CallDetailPage refreshKey={refreshKey} />} />
         <Route path="/platforms/:platform" element={<PlatformPage refreshKey={refreshKey} />} />
         <Route path="/zoho-crm" element={<ZohoCrmPage refreshKey={refreshKey} />} />
-        <Route path="/zoho-accounts" element={<ZohoAccountsPage refreshKey={refreshKey} />} />
+        <Route
+          path="/zoho-accounts"
+          element={isManager ? <ZohoAccountsPage refreshKey={refreshKey} /> : <Navigate to="/" replace />}
+        />
         <Route path="/lead-360" element={<Lead360Page refreshKey={refreshKey} />} />
         <Route path="/leads/:leadId" element={<LeadDetailPage refreshKey={refreshKey} />} />
         <Route path="/pitch-training" element={<PitchTrainingPage />} />
-        <Route path="/settings" element={<SettingsPage />} />
+        <Route
+          path="/settings"
+          element={isManager ? <SettingsPage /> : <Navigate to="/" replace />}
+        />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </AppShell>
@@ -3009,8 +3828,10 @@ function WorkspaceRoutes() {
 
 export default function App() {
   return (
-    <BrowserRouter>
-      <WorkspaceRoutes />
-    </BrowserRouter>
+    <AuthProvider>
+      <BrowserRouter>
+        <WorkspaceRoutes />
+      </BrowserRouter>
+    </AuthProvider>
   );
 }

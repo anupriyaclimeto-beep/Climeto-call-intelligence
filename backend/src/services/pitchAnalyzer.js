@@ -834,3 +834,53 @@ ${playbookContext}`;
   return updateRoleplaySession(sessionId, { score, status: 'completed' });
 }
 
+export async function transcribeRoleplayAudio(audioBuffer, mimeType = 'audio/webm') {
+  if (!audioBuffer || audioBuffer.length === 0) {
+    throw new Error('Empty audio recording');
+  }
+  const { apiKey, model, useLiveAi } = getGeminiConfig();
+  if (!useLiveAi) {
+    return { text: 'Demo voice transcript captured.', model: 'test-fallback' };
+  }
+
+  const cleanMime = String(mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const body = {
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            text: 'Transcribe this Indian sales executive voice message accurately in natural Hinglish or English (using Latin/English letters, not Devanagari). Return ONLY the spoken words with no quotes or extra commentary. If no speech is audible, return an empty string.',
+          },
+          {
+            inlineData: {
+              mimeType: cleanMime,
+              data: audioBuffer.toString('base64'),
+            },
+          },
+        ],
+      },
+    ],
+    generationConfig: {
+      temperature: 0.1,
+    },
+  };
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(30000),
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Gemini audio transcription failed (${res.status}): ${errText.slice(0, 200)}`);
+  }
+
+  const json = await res.json();
+  const text = String(json?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+  return { text, model };
+}
+

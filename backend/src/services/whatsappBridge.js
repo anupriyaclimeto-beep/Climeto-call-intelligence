@@ -8,6 +8,7 @@ import makeWASocket, {
 import QRCode from 'qrcode';
 import {
   all,
+  applyContactNameByPhone,
   get,
   upsertWhatsAppMessage,
 } from '../db.js';
@@ -380,10 +381,52 @@ export async function startExecutiveWhatsAppSession(executiveId, { sendEvent = (
       });
     }
 
+    const sessionContactNames = new Map();
+
+    function learnContacts(contacts = []) {
+      let updatedLeads = 0;
+      for (const c of contacts) {
+        const name = String(c.name || c.notify || c.verifiedName || '').trim();
+        if (!c.id || !name) continue;
+        sessionContactNames.set(c.id, name);
+        let phone = '';
+        if (c.id.endsWith('@s.whatsapp.net')) {
+          phone = jidToPhoneNumber(c.id);
+        } else if (c.id.endsWith('@lid')) {
+          phone = resolveLidToPhone(sessionPath, c.id);
+        }
+        if (phone) {
+          sessionContactNames.set(phone, name);
+          const res = applyContactNameByPhone(phone, name);
+          updatedLeads += res.updated || 0;
+        }
+      }
+      if (updatedLeads > 0) {
+        console.log(`[WhatsApp Bridge] Resolved ${updatedLeads} lead name(s) from WhatsApp phonebook (${executiveName}).`);
+      }
+    }
+
+    sock.ev.on('contacts.upsert', (contacts) => {
+      try {
+        learnContacts(contacts);
+      } catch (err) {
+        console.warn('[WhatsApp Bridge] contacts.upsert notice:', err.message);
+      }
+    });
+
+    sock.ev.on('contacts.update', (updates) => {
+      try {
+        learnContacts(updates);
+      } catch (err) {
+        console.warn('[WhatsApp Bridge] contacts.update notice:', err.message);
+      }
+    });
+
     // Sync historical / previous chats sent by WhatsApp right after linking
     sock.ev.on('messaging-history.set', ({ messages = [], contacts = [] }) => {
       try {
-        const contactNameMap = new Map();
+        learnContacts(contacts);
+        const contactNameMap = new Map(sessionContactNames);
         for (const c of contacts) {
           const name = c.name || c.notify || c.verifiedName || '';
           if (c.id && name) contactNameMap.set(c.id, name);
@@ -433,7 +476,7 @@ export async function startExecutiveWhatsAppSession(executiveId, { sendEvent = (
         if (type !== 'notify' && type !== 'append') return;
 
         for (const msg of m.messages) {
-          const saved = ingestBaileysMessage(msg);
+          const saved = ingestBaileysMessage(msg, sessionContactNames);
           if (!saved) continue;
 
           sendEvent('whatsapp.received', {

@@ -1,6 +1,10 @@
 import dotenv from 'dotenv';
 import {
+  all,
+  isPhoneLikeName,
+  mergeDuplicateLeadsByPhone,
   persistDb,
+  updateLeadProfile,
   upsertLeadFromZoho,
   upsertZohoAccount,
   saveZohoAccountMeta,
@@ -269,6 +273,7 @@ export async function syncZohoCrm(options = {}) {
     }
 
     persistDb();
+    mergeDuplicateLeadsByPhone();
 
     return {
       ok: true,
@@ -284,6 +289,96 @@ export async function syncZohoCrm(options = {}) {
       error: err.message || String(err),
     };
   }
+}
+
+/**
+ * Looks up unnamed or unlinked local leads in Zoho CRM (Leads & Contacts) by 10-digit phone
+ * and attaches their official Zoho Name, Company, Stage, and Zoho CRM link.
+ */
+export async function linkUnnamedLeadsWithZoho(options = {}) {
+  const mergeRes = mergeDuplicateLeadsByPhone();
+  const clientId = options.clientId || process.env.ZOHO_CLIENT_ID || '';
+  const clientSecret = options.clientSecret || process.env.ZOHO_CLIENT_SECRET || '';
+  const refreshToken = options.refreshToken || process.env.ZOHO_REFRESH_TOKEN || '';
+
+  if (!clientId || !clientSecret || !refreshToken) {
+    return { ok: true, merged: mergeRes.merged, linked: 0, checked: 0, skippedZoho: true };
+  }
+
+  const limit = Math.min(Math.max(Number(options.limit || 25), 1), 60);
+  const candidates = all('SELECT * FROM leads WHERE client_phone IS NOT NULL AND client_phone != ""')
+    .filter((l) => isPhoneLikeName(l.client_name) || !l.zoho_url)
+    .slice(0, limit);
+
+  if (!candidates.length) {
+    return { ok: true, merged: mergeRes.merged, linked: 0, checked: 0 };
+  }
+
+  const { accessToken, apiDomain } = await getZohoAccessToken(options);
+  const crmBaseUrl = (process.env.ZOHO_CRM_BASE_URL || 'https://crm.zoho.in/crm/tab/Leads').replace(/\/+$/, '');
+  const headers = {
+    Authorization: `Zoho-oauthtoken ${accessToken}`,
+    Accept: 'application/json',
+  };
+
+  let linked = 0;
+  let checked = 0;
+
+  for (const lead of candidates) {
+    const digits = String(lead.client_phone || '').replace(/\D/g, '');
+    const last10 = digits.length >= 10 ? digits.slice(-10) : '';
+    if (!last10) continue;
+    checked += 1;
+
+    let match = null;
+    let moduleName = 'Leads';
+    for (const mod of ['Leads', 'Contacts']) {
+      try {
+        const url = `${apiDomain.replace(/\/+$/, '')}/crm/v2/${mod}/search?phone=${encodeURIComponent(last10)}`;
+        const res = await fetch(url, { headers });
+        if (res.status === 204 || !res.ok) continue;
+        const json = await res.json();
+        if (Array.isArray(json.data) && json.data.length > 0) {
+          match = json.data[0];
+          moduleName = mod;
+          break;
+        }
+      } catch {
+        // Continue to next module
+      }
+    }
+
+    if (match) {
+      const fullName =
+        match.Full_Name ||
+        `${match.First_Name || ''} ${match.Last_Name || ''}`.trim() ||
+        match.Company ||
+        lead.client_name;
+      const company =
+        match.Company ||
+        match.Account_Name?.name ||
+        (!isPhoneLikeName(fullName) ? fullName : lead.company);
+      const email = match.Email || lead.email || '';
+      const stage = match.Lead_Status || (moduleName === 'Contacts' ? 'Customer / Contact' : lead.stage);
+      const hotness = match.Lead_Status ? mapLeadHotness(match.Lead_Status) : lead.hotness;
+      const zohoUrl =
+        moduleName === 'Contacts'
+          ? `${crmBaseUrl.replace('/Leads', '/Contacts')}/${match.id}`
+          : `${crmBaseUrl}/${match.id}`;
+
+      updateLeadProfile(lead.id, {
+        client_name: fullName,
+        company,
+        email,
+        stage,
+        hotness,
+        zoho_url: zohoUrl,
+      });
+      linked += 1;
+    }
+  }
+
+  return { ok: true, merged: mergeRes.merged, checked, linked };
 }
 
 /**
