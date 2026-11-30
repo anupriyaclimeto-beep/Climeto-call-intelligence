@@ -1,7 +1,13 @@
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { initializeDb, createCompletedCall, syncExecutiveDirectoryFromCalling } from './db.js';
+import {
+  initializeDb,
+  createCompletedCall,
+  syncExecutiveDirectoryFromCalling,
+  listCalls,
+  getClientIntelByTarget,
+} from './db.js';
 import { createApp } from './createApp.js';
 import { createSupabaseBridge } from './services/supabaseBridge.js';
 import { syncManyreachEvents } from './jobs/manyreachSyncSkeleton.js';
@@ -12,6 +18,8 @@ import {
   enqueueLiveCallEvaluation,
   setTrainingEventEmitter,
 } from './services/pitchAnalyzer.js';
+import { extractClientIntelForCall } from './services/clientIntelExtractor.js';
+import { extractAndSaveCallAnalysis } from './services/callExtractor.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -33,6 +41,29 @@ function sendEvent(type, payload) {
 
 setTrainingEventEmitter(sendEvent);
 
+async function triggerCallIntelExtraction(call) {
+  if (!call?.id) return;
+  try {
+    const intel = await extractClientIntelForCall(call.id);
+    try {
+      await extractAndSaveCallAnalysis({
+        callId: call.id,
+        transcript: call.transcript || call.summary || '',
+        callDate: call.created_at,
+        callerNumber: call.client_phone,
+      });
+    } catch (analysisErr) {
+      console.warn(`[CallAnalysis] Auto-extraction notice for call ${call.id}:`, analysisErr.message);
+    }
+    sendEvent('client.intel_extracted', intel);
+    sendEvent('client.intel_updated', intel);
+    return intel;
+  } catch (err) {
+    console.warn(`[ClientIntel] Auto-extraction error for call ${call.id}:`, err.message);
+    return null;
+  }
+}
+
 const supabaseBridge = createSupabaseBridge({
   upsertCall(payload) {
     return createCompletedCall(payload);
@@ -49,6 +80,7 @@ const supabaseBridge = createSupabaseBridge({
       created_at: call.created_at,
     });
     enqueueLiveCallEvaluation(call.id);
+    triggerCallIntelExtraction(call);
   },
 });
 
@@ -79,6 +111,7 @@ app.post('/api/calls/complete', (req, res) => {
     created_at: call.created_at,
   });
   enqueueLiveCallEvaluation(call.id);
+  triggerCallIntelExtraction(call);
   return res.status(201).json({ success: true, data: call });
 });
 
@@ -108,6 +141,7 @@ app.post('/api/dev/simulate-call', (_req, res) => {
     created_at: call.created_at,
   });
   enqueueLiveCallEvaluation(call.id);
+  triggerCallIntelExtraction(call);
 
   return res.status(201).json({ success: true, data: call });
 });
@@ -116,6 +150,21 @@ await supabaseBridge.start();
 
 app.listen(port, () => {
   console.log(`Workspace API running on http://localhost:${port}`);
+
+  // Auto-backfill real client intel for existing calls sequentially
+  (async () => {
+    try {
+      const allCalls = listCalls();
+      for (const c of allCalls) {
+        const existing = getClientIntelByTarget('call', c.id);
+        if (!existing) {
+          await triggerCallIntelExtraction(c);
+        }
+      }
+    } catch (err) {
+      console.warn('[ClientIntel] Initial call intel sync notice:', err.message);
+    }
+  })();
 
   // Auto-resume any authenticated WhatsApp Multi-Device sessions
   autoResumeWhatsAppSessions({ sendEvent }).catch((err) => {
