@@ -134,7 +134,8 @@ export default function TasksPage({ refreshKey }) {
   );
 
   useEffect(() => {
-    loadTasks({ silent: false });
+    loadTasks({ silent: tasks.length > 0 });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadTasks, refreshKey]);
 
   async function handleSyncNow() {

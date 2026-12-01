@@ -112,15 +112,21 @@ function useAsync(loader, deps) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const hasDataRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
+    if (!hasDataRef.current) {
+      setLoading(true);
+    }
     setError('');
 
     loader()
       .then((result) => {
-        if (!cancelled) setData(result);
+        if (!cancelled) {
+          hasDataRef.current = true;
+          setData(result);
+        }
       })
       .catch((err) => {
         if (!cancelled) setError(err.message || 'Something went wrong');
@@ -369,6 +375,7 @@ function AppShell({ children, liveNotice }) {
 }
 
 function DashboardPage({ refreshKey }) {
+  const { isManager } = useAuth();
   const dashboard = useAsync(() => api('/api/dashboard'), [refreshKey]);
 
   const stats = dashboard.data?.stats || {};
@@ -417,6 +424,7 @@ function DashboardPage({ refreshKey }) {
       accent: '#fffbeb',
       border: '#fde68a',
       color: '#b45309',
+      managerOnly: true,
     },
     {
       to: '/platforms/email',
@@ -438,7 +446,7 @@ function DashboardPage({ refreshKey }) {
       border: '#cbd5e1',
       color: '#334155',
     },
-  ];
+  ].filter((card) => !card.managerOnly || isManager);
 
   return (
     <section className="page-stack" style={{ gap: '1.15rem' }}>
@@ -475,11 +483,13 @@ function DashboardPage({ refreshKey }) {
 
       {dashboard.error ? <ErrorCard message={dashboard.error} /> : null}
 
-      {/* 6 CLICKABLE CHANNEL KPI CARDS */}
+      {/* CLICKABLE CHANNEL KPI CARDS — balanced 1-row (5 cards for Exec) or 3x2 (6 cards for Admin) */}
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+          gridTemplateColumns: isManager
+            ? 'repeat(auto-fit, minmax(280px, 1fr))'
+            : 'repeat(auto-fit, minmax(175px, 1fr))',
           gap: '0.85rem',
         }}
       >
@@ -3031,8 +3041,11 @@ function WhatsAppFeedPage({ refreshKey }) {
     [search, selectedExec, selectedDirection],
   );
 
+  const waInitializedRef = useRef(false);
   useEffect(() => {
-    loadMessages({ silent: false });
+    const isSilent = waInitializedRef.current;
+    waInitializedRef.current = true;
+    loadMessages({ silent: isSilent });
   }, [loadMessages, refreshKey]);
 
   return (
@@ -3733,13 +3746,21 @@ function useRealtimeUpdates() {
   useEffect(() => {
     const source = new EventSource(`${API_BASE}/api/events`);
     let noticeTimer;
+    let refreshTimer;
+
+    function scheduleRefresh() {
+      clearTimeout(refreshTimer);
+      refreshTimer = window.setTimeout(() => {
+        setRefreshKey((value) => value + 1);
+      }, 2500);
+    }
 
     source.onmessage = (event) => {
       try {
         const message = JSON.parse(event.data);
         if (message.type === 'call.completed') {
           const clientName = message.payload?.client_name || 'New prospect';
-          setRefreshKey((value) => value + 1);
+          scheduleRefresh();
           setLiveNotice(`New completed call received: ${clientName}`);
 
           clearTimeout(noticeTimer);
@@ -3749,7 +3770,7 @@ function useRealtimeUpdates() {
         } else if (message.type === 'whatsapp.received') {
           const clientName = message.payload?.client_name || message.payload?.client_phone || 'WhatsApp contact';
           const snippet = message.payload?.message ? `: "${message.payload.message.slice(0, 45)}..."` : '';
-          setRefreshKey((value) => value + 1);
+          scheduleRefresh();
           setLiveNotice(`💬 New WhatsApp from ${clientName}${snippet}`);
 
           clearTimeout(noticeTimer);
@@ -3757,8 +3778,8 @@ function useRealtimeUpdates() {
             setLiveNotice('');
           }, 5000);
         } else if (message.type === 'whatsapp.session_updated') {
-          setRefreshKey((value) => value + 1);
           if (message.payload?.status === 'connected') {
+            scheduleRefresh();
             setLiveNotice(`🟢 WhatsApp linked for ${message.payload.executiveName || 'Executive'} (${message.payload.phone || 'Ready'})`);
             clearTimeout(noticeTimer);
             noticeTimer = window.setTimeout(() => {
@@ -3773,6 +3794,7 @@ function useRealtimeUpdates() {
 
     return () => {
       clearTimeout(noticeTimer);
+      clearTimeout(refreshTimer);
       source.close();
     };
   }, []);
