@@ -19,6 +19,8 @@ import {
   listCalls,
   listCampaignFeed,
   listClientIntel,
+  countClientIntel,
+  ensureRealCallsHaveClientIntel,
   listExecutives,
   listKnowledgeDocs,
   listLeads,
@@ -39,6 +41,13 @@ import {
   saveBatchCallExtractions,
   getCallExtractionsByCallId,
   updateCallExtractionField,
+  hasAnalyzedClientIntel,
+  getClientTimelineData,
+  listFollowups,
+  updateFollowup,
+  addClientNote,
+  getClientNotes,
+  upsertFollowup,
 } from './db.js';
 import { receiveManyreachWebhook } from './services/manyreachWebhook.js';
 import { syncManyreachEvents } from './jobs/manyreachSyncSkeleton.js';
@@ -78,8 +87,7 @@ import {
   ingestUploadedFiles,
 } from './services/knowledgeBase.js';
 import { extractClientIntelForCall } from './services/clientIntelExtractor.js';
-import { enrichCompanyProfile, lookupVerifiedCompany } from './services/companyIntelEnricher.js';
-import { searchByName, getMasterData, getFinancials } from './services/mcaProvider.js';
+import { enrichCompanyProfile, lookupVerifiedCompany } from './services/companyIntelEnricher.js';import { searchByName, getMasterData, getFinancials } from './services/mcaProvider.js';
 import { scrapeOfficialWebsite } from './services/websiteScraper.js';
 import { classifyIndustry } from './services/industryClassifier.js';
 import { mergeSectionA, createUnifiedDossier } from './services/dossierMerge.js';
@@ -659,17 +667,21 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
     const cleanContactPhone = isMockPhone(item.contact_phone) ? verifiedPhone : item.contact_phone;
     return {
       ...item,
+      executive_name: item.executive_name || item.call_executive_name || null,
+      call_time: item.call_time || item.created_at || null,
       contact_phone: cleanContactPhone || null,
       company_phone: verifiedPhone || cleanContactPhone || null,
     };
   }
 
   app.get('/api/training/intel', (req, res) => {
-    const limit = Number(req.query.limit || 50);
+    const limit = Math.min(Math.max(Number(req.query.limit || 500), 1), 5000);
+    const offset = Math.max(Number(req.query.offset || 0), 0);
     const search = String(req.query.search || '').trim();
     const temperature = String(req.query.temperature || '').trim();
-    const list = listClientIntel({ limit, search, temperature }).map(formatIntelItem);
-    return res.json({ success: true, data: list });
+    const list = listClientIntel({ limit, offset, search, temperature }).map(formatIntelItem);
+    const total = countClientIntel({ search, temperature });
+    return res.json({ success: true, total, data: list });
   });
 
   app.get('/api/training/intel/target/:targetType/:targetId', (req, res) => {
@@ -682,7 +694,8 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
 
   app.post('/api/training/intel/extract/:callId', async (req, res) => {
     try {
-      const intel = await extractClientIntelForCall(req.params.callId);
+      const force = req.query.force === 'true';
+      const intel = await extractClientIntelForCall(req.params.callId, { force });
       return res.status(201).json({ success: true, data: intel });
     } catch (err) {
       return res.status(400).json({ success: false, message: err.message });
@@ -691,15 +704,64 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
 
   app.post('/api/training/intel/sync-calls', async (_req, res) => {
     try {
+      // 1. Pull real calls from Supabase first (if bridge is active)
+      if (supabaseBridge?.backfillOlderCalls) {
+        try {
+          const limit = Number(process.env.SUPABASE_SYNC_MAX_LIMIT || 5000);
+          await supabaseBridge.backfillOlderCalls(limit);
+          console.log(`[SyncCalls] Supabase backfill done (limit=${limit}).`);
+        } catch (bfErr) {
+          console.warn('[SyncCalls] Supabase backfill notice:', bfErr.message);
+        }
+      }
+
+      // Ensure every real call has a baseline chronological entry (zero fake data)
+      ensureRealCallsHaveClientIntel();
+
+      // 2. Get all calls now in local DB (already sorted newest-first)
       const allCalls = listCalls();
       const results = [];
+      let skippedMock = 0;
+      let skippedNoTranscript = 0;
+      let skippedAlreadyAnalyzed = 0;
+      const MAX_AI_PER_SYNC = 40;
+
+      // Mock seed call IDs to skip
+      const MOCK_ID_RE = /^call-(0[0-9]|10)$/;
+
       for (const call of allCalls) {
+        if (results.length >= MAX_AI_PER_SYNC) break;
+
+        // Skip mock seed calls
+        if (MOCK_ID_RE.test(call.id)) {
+          skippedMock++;
+          continue;
+        }
+
+        // Skip calls without a usable transcript
+        const transcript = String(call.transcript || call.summary || '').trim();
+        if (
+          !transcript ||
+          transcript.length < 40 ||
+          transcript.toLowerCase() === 'transcript pending.' ||
+          transcript.toLowerCase() === 'no transcript available.'
+        ) {
+          skippedNoTranscript++;
+          continue;
+        }
+
+        // Skip calls already analyzed with AI (use cache)
+        if (hasAnalyzedClientIntel(call.id)) {
+          skippedAlreadyAnalyzed++;
+          continue;
+        }
+
         try {
           const intel = await extractClientIntelForCall(call.id);
           try {
             await extractAndSaveCallAnalysis({
               callId: call.id,
-              transcript: call.transcript || call.summary || '',
+              transcript,
               callDate: call.created_at,
               callerNumber: call.client_phone,
             });
@@ -709,7 +771,19 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
           console.warn(`[SyncCalls] Notice for call ${call.id}:`, callErr.message);
         }
       }
-      return res.status(200).json({ success: true, count: results.length, data: results });
+
+      console.log(
+        `[SyncCalls] Done. analyzed=${results.length}, skipped_mock=${skippedMock}, skipped_no_transcript=${skippedNoTranscript}, skipped_already_analyzed=${skippedAlreadyAnalyzed}`,
+      );
+
+      return res.status(200).json({
+        success: true,
+        count: results.length,
+        skipped_mock: skippedMock,
+        skipped_no_transcript: skippedNoTranscript,
+        skipped_already_analyzed: skippedAlreadyAnalyzed,
+        data: results,
+      });
     } catch (err) {
       return res.status(500).json({ success: false, message: err.message });
     }
@@ -933,6 +1007,203 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
 
   app.patch('/api/calls/:id/fields/:fieldName', patchCallFieldHandler);
   app.patch('/api/training/intel/calls/:id/fields/:fieldName', patchCallFieldHandler);
+
+  // ── Client Timeline, Followups & Change Log Endpoints ───────────────────────
+
+  app.get('/api/training/intel/:id/timeline', (req, res) => {
+    try {
+      const clientId = String(req.params.id || '').trim();
+      const sort = req.query.sort === 'asc' ? 'ASC' : 'DESC';
+      const data = getClientTimelineData(clientId, { sortOrder: sort });
+      return res.json({ success: true, data });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.get('/api/training/intel/upcoming-followups', (req, res) => {
+    try {
+      const assignedTo = req.query.assignedTo ? String(req.query.assignedTo).trim() : null;
+      const status = req.query.status ? String(req.query.status).trim() : null;
+      const allFollowups = listFollowups({ assignedTo, status });
+
+      const now = new Date();
+      const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      const todayEnd = todayStart + 24 * 60 * 60 * 1000 - 1;
+      const tomorrowEnd = todayEnd + 24 * 60 * 60 * 1000;
+      const weekEnd = todayStart + 7 * 24 * 60 * 60 * 1000;
+
+      const grouped = {
+        overdue: [],
+        today: [],
+        tomorrow: [],
+        this_week: [],
+        later: [],
+        unconfirmed: [],
+      };
+
+      for (const item of allFollowups) {
+        if (!item.due_at || item.date_confidence === 'unclear') {
+          grouped.unconfirmed.push(item);
+          continue;
+        }
+
+        const dueTime = new Date(item.due_at).getTime();
+        if (isNaN(dueTime)) {
+          grouped.unconfirmed.push(item);
+          continue;
+        }
+
+        if (item.status === 'pending' && dueTime < todayStart) {
+          grouped.overdue.push(item);
+        } else if (dueTime >= todayStart && dueTime <= todayEnd) {
+          grouped.today.push(item);
+        } else if (dueTime > todayEnd && dueTime <= tomorrowEnd) {
+          grouped.tomorrow.push(item);
+        } else if (dueTime > tomorrowEnd && dueTime <= weekEnd) {
+          grouped.this_week.push(item);
+        } else {
+          grouped.later.push(item);
+        }
+      }
+
+      // Sort each bucket deterministically by real dates
+      grouped.overdue.sort((a, b) => new Date(b.due_at).getTime() - new Date(a.due_at).getTime());
+      grouped.today.sort((a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime());
+      grouped.tomorrow.sort((a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime());
+      grouped.this_week.sort((a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime());
+      grouped.later.sort((a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime());
+      grouped.unconfirmed.sort(
+        (a, b) =>
+          new Date(b.call_time || b.created_at).getTime() -
+          new Date(a.call_time || a.created_at).getTime(),
+      );
+
+      return res.json({
+        success: true,
+        data: {
+          grouped,
+          counts: {
+            overdue: grouped.overdue.length,
+            today: grouped.today.length,
+            tomorrow: grouped.tomorrow.length,
+            this_week: grouped.this_week.length,
+            later: grouped.later.length,
+            unconfirmed: grouped.unconfirmed.length,
+            total: allFollowups.length,
+          },
+          all: allFollowups,
+        },
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.patch('/api/training/intel/followups/:id', (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const updated = updateFollowup(id, req.body || {});
+      if (!updated) {
+        return res.status(404).json({ success: false, message: 'Follow-up not found' });
+      }
+      return res.json({ success: true, data: updated });
+    } catch (err) {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/training/intel/:id/notes', (req, res) => {
+    try {
+      const clientId = String(req.params.id || '').trim();
+      const note = String(req.body?.note || '').trim();
+      const author = String(req.body?.author || 'BD Executive').trim();
+      if (!note) {
+        return res.status(400).json({ success: false, message: 'Note text is required' });
+      }
+      const saved = addClientNote({ clientId, note, author });
+      return res.status(201).json({ success: true, data: saved });
+    } catch (err) {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  app.get('/api/training/intel/calendar-summary', (_req, res) => {
+    try {
+      const allCalls = listCalls();
+      const allFollowups = listFollowups();
+      
+      const daysMap = {};
+
+      for (const c of allCalls) {
+        if (!c.created_at) continue;
+        const dateKey = c.created_at.slice(0, 10);
+        if (!daysMap[dateKey]) daysMap[dateKey] = { calls: 0, followups: 0 };
+        daysMap[dateKey].calls += 1;
+      }
+
+      for (const f of allFollowups) {
+        if (!f.due_at) continue;
+        const dateKey = f.due_at.slice(0, 10);
+        if (!daysMap[dateKey]) daysMap[dateKey] = { calls: 0, followups: 0 };
+        daysMap[dateKey].followups += 1;
+      }
+
+      return res.json({ success: true, data: daysMap });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.get('/api/training/intel/export-csv', (req, res) => {
+    try {
+      const type = req.query.type || 'timeline';
+      const allFollowups = listFollowups();
+      const allCalls = listCalls();
+
+      let csv = '';
+      if (type === 'followups') {
+        csv = 'ID,Company,Contact,Phone,Action,Due At,Confidence,Status,Assigned To,Original Quote\n';
+        for (const f of allFollowups) {
+          const row = [
+            f.id,
+            `"${(f.company_name || '').replace(/"/g, '""')}"`,
+            `"${(f.contact_name || '').replace(/"/g, '""')}"`,
+            f.contact_phone || '',
+            `"${(f.action || '').replace(/"/g, '""')}"`,
+            f.due_at || 'Not confirmed',
+            f.date_confidence,
+            f.status,
+            `"${(f.assigned_to || '').replace(/"/g, '""')}"`,
+            `"${(f.original_quote || '').replace(/"/g, '""')}"`,
+          ];
+          csv += row.join(',') + '\n';
+        }
+      } else {
+        csv = 'Call ID,Date,Executive,Client,Phone,Duration (s),Sentiment,Summary,Next Action\n';
+        for (const c of allCalls) {
+          const row = [
+            c.id,
+            c.created_at || '',
+            `"${(c.executive_name || '').replace(/"/g, '""')}"`,
+            `"${(c.client_name || c.company || '').replace(/"/g, '""')}"`,
+            c.client_phone || '',
+            c.duration_seconds || 0,
+            c.sentiment || '',
+            `"${(c.summary || '').replace(/"/g, '""')}"`,
+            `"${(c.next_action || c.promise || '').replace(/"/g, '""')}"`,
+          ];
+          csv += row.join(',') + '\n';
+        }
+      }
+
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', `attachment; filename="client_intel_${type}_export.csv"`);
+      return res.send(csv);
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  });
 
   return app;
 }

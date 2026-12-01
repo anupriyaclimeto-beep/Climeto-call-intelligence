@@ -35,7 +35,7 @@ const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:4200';
 const navItems = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
   { to: '/calls', label: 'Calls', icon: Phone },
-  { to: '/client-intel', label: 'Client Intel', icon: Building2 },
+  { to: '/client-intel', label: 'Client Details', icon: Building2 },
   { to: '/platforms/whatsapp', label: 'WhatsApp', icon: MessageCircleMore },
   { to: '/pitch-training', label: 'Pitch Training', icon: Sparkles },
   { to: '/platforms/email', label: 'Email', icon: Mail },
@@ -193,7 +193,7 @@ function buildZohoUrl(record, settings) {
 function pageTitle(pathname) {
   if (pathname.startsWith('/calls/')) return 'Call Detail';
   if (pathname.startsWith('/calls')) return 'Calls';
-  if (pathname.startsWith('/client-intel')) return 'Client Intel';
+  if (pathname.startsWith('/client-intel')) return 'Client Details';
   if (pathname.startsWith('/pitch-training')) return 'Pitch Training';
   if (pathname.startsWith('/platforms/')) return 'Platform Feed';
   if (pathname.startsWith('/zoho-crm')) return 'Zoho CRM';

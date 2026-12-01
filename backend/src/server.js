@@ -7,7 +7,14 @@ import {
   syncExecutiveDirectoryFromCalling,
   listCalls,
   getClientIntelByTarget,
+  listFollowups,
+  updateFollowup,
+  upsertFollowup,
+  ensureRealCallsHaveClientIntel,
+  persistDb,
+  run,
 } from './db.js';
+import { parseFollowupDate, isValidFollowupAction } from './services/dateParser.js';
 import { createApp } from './createApp.js';
 import { createSupabaseBridge } from './services/supabaseBridge.js';
 import { syncManyreachEvents } from './jobs/manyreachSyncSkeleton.js';
@@ -65,8 +72,11 @@ async function triggerCallIntelExtraction(call) {
 }
 
 const supabaseBridge = createSupabaseBridge({
-  upsertCall(payload) {
-    return createCompletedCall(payload);
+  upsertCall(payload, opts) {
+    return createCompletedCall(payload, opts);
+  },
+  onBatchComplete() {
+    persistDb();
   },
   syncCallingUsers(users) {
     return syncExecutiveDirectoryFromCalling(users);
@@ -151,15 +161,124 @@ await supabaseBridge.start();
 app.listen(port, () => {
   console.log(`Workspace API running on http://localhost:${port}`);
 
-  // Auto-backfill real client intel for existing calls sequentially
+  // Auto-backfill real client intel & followups sequentially
   (async () => {
     try {
+      const MOCK_ID_RE = /^call-(0[0-9]|10)$/;
+
+      // 1. Pull full real call history from Supabase if local DB doesn't have it yet
+      const currentCount = listCalls().length;
+      if (supabaseBridge?.enabled && currentCount < 2500) {
+        const bf = await supabaseBridge.backfillOlderCalls(5000);
+        console.log(`[SupabaseFullSync] Fetched ${bf.fetched} completed calls, synced ${bf.synced}.`);
+      }
+
+      // 2. Ensure every real call has a baseline chronological client_intel row (zero fake data)
+      const createdBaseline = ensureRealCallsHaveClientIntel();
+      if (createdBaseline > 0) {
+        console.log(`[ClientIntel] Added ${createdBaseline} baseline chronological call profile(s).`);
+      }
+
       const allCalls = listCalls();
-      for (const c of allCalls) {
-        const existing = getClientIntelByTarget('call', c.id);
-        if (!existing) {
-          await triggerCallIntelExtraction(c);
+      const callById = new Map(allCalls.map((c) => [c.id, c]));
+
+      // 3. Clean boilerplate & re-sync AI follow-up dates deterministically
+      let reparsedCount = 0;
+      let removedBoilerplate = 0;
+      for (const fol of listFollowups({ limit: 5000 })) {
+        if (fol.created_by !== 'ai') continue;
+        if (!isValidFollowupAction(fol.action)) {
+          run('DELETE FROM followups WHERE id = ?', [fol.id]);
+          removedBoilerplate++;
+          continue;
         }
+        const srcCall = callById.get(fol.source_call_id);
+        const intelRow = fol.source_call_id ? getClientIntelByTarget('call', fol.source_call_id) : null;
+        const rawQuote =
+          fol.original_quote && !/^(pending follow-up|no firm promise)$/i.test(String(fol.original_quote).trim())
+            ? fol.original_quote
+            : null;
+        const phrase =
+          (intelRow?.next_followup && !/^(pending follow-up|no firm promise)$/i.test(intelRow.next_followup)
+            ? intelRow.next_followup
+            : null) ||
+          rawQuote ||
+          fol.action ||
+          '';
+        const parsed = parseFollowupDate(phrase, srcCall?.created_at || fol.call_time || fol.created_at);
+        if (parsed.dueAt !== fol.due_at || parsed.dateConfidence !== fol.date_confidence) {
+          updateFollowup(fol.id, {
+            due_at: parsed.dueAt,
+            date_confidence: parsed.dateConfidence,
+          });
+          reparsedCount++;
+        }
+      }
+
+      // 4. Backfill valid followups from real call action_items / next_action where missing
+      let createdFollowups = 0;
+      const existingFollowupCalls = new Set(listFollowups({ limit: 5000 }).map((f) => f.source_call_id).filter(Boolean));
+      for (const c of allCalls) {
+        if (MOCK_ID_RE.test(c.id)) continue;
+        if (existingFollowupCalls.has(c.id)) continue;
+        const promise = String(c.promise || '').trim();
+        const nextAct = String(c.next_action || c.nextAction || '').trim();
+        const rawAction =
+          promise && !/^(no firm promise|pending follow-up)$/i.test(promise)
+            ? promise
+            : nextAct;
+        if (!isValidFollowupAction(rawAction)) continue;
+
+        const intelRow = getClientIntelByTarget('call', c.id);
+        const phrase =
+          (intelRow?.next_followup && !/^(pending follow-up|no firm promise)$/i.test(intelRow.next_followup)
+            ? intelRow.next_followup
+            : null) || rawAction;
+        const parsed = parseFollowupDate(phrase, c.created_at);
+        // Only schedule historical/older followups if they have a real date OR are from recent calls (last 7 days)
+        const ageDays = c.created_at ? (Date.now() - new Date(c.created_at).getTime()) / (24 * 60 * 60 * 1000) : 999;
+        if (!parsed.dueAt && ageDays > 7) continue;
+
+        upsertFollowup(
+          {
+            clientId: intelRow?.id || c.id,
+            sourceCallId: c.id,
+            action: rawAction,
+            dueAt: parsed.dueAt,
+            dateConfidence: parsed.dateConfidence,
+            originalQuote: rawAction,
+            assignedTo: c.executive_name || null,
+            createdBy: 'ai',
+          },
+          { skipPersist: true },
+        );
+        createdFollowups++;
+      }
+
+      if (removedBoilerplate > 0 || reparsedCount > 0 || createdFollowups > 0) {
+        persistDb();
+        console.log(
+          `[Followups] Synced: removed_boilerplate=${removedBoilerplate}, reparsed=${reparsedCount}, created=${createdFollowups}.`,
+        );
+      }
+
+      // 5. Run Gemini AI extraction on newest unanalyzed calls with real transcripts (capped per boot)
+      let aiProcessed = 0;
+      const MAX_STARTUP_AI = 150;
+      for (const c of allCalls) {
+        if (aiProcessed >= MAX_STARTUP_AI) break;
+        if (MOCK_ID_RE.test(c.id)) continue;
+        const existing = getClientIntelByTarget('call', c.id);
+        if (existing?.extraction_source === 'gemini_ai') continue;
+        const transcript = String(c.transcript || c.summary || '').trim();
+        if (
+          !transcript ||
+          transcript.length < 40 ||
+          transcript.toLowerCase() === 'transcript pending.' ||
+          transcript.toLowerCase() === 'no transcript available.'
+        ) continue;
+        await triggerCallIntelExtraction(c);
+        aiProcessed++;
       }
     } catch (err) {
       console.warn('[ClientIntel] Initial call intel sync notice:', err.message);

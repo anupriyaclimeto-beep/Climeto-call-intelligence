@@ -1,3 +1,10 @@
+export function normalizePhoneLast10(phone) {
+  if (phone == null) return null;
+  const digits = String(phone).replace(/\D/g, '');
+  if (digits.length < 10) return digits || null;
+  return digits.slice(-10);
+}
+
 /**
  * Normalize phone numbers to E.164-ish +91... for Indian mobiles.
  * Leaves already-international numbers alone when possible.

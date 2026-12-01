@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:4200';
 
@@ -29,8 +29,8 @@ function SourcePill({ source, derivedBy, confidence }) {
     bg = '#f3e8ff';
     color = '#7e22ce';
     border = '#e9d5ff';
-  } else if (source === 'call_ai' || source === 'call_transcript') {
-    label = 'Call Speech';
+  } else if (source === 'call_ai' || source === 'call_transcript' || source === 'gemini_ai') {
+    label = 'Call Evidence';
     bg = '#ecfdf5';
     color = '#047857';
     border = '#a7f3d0';
@@ -163,6 +163,40 @@ export default function ClientIntelCard({ intel, onSyncZoho, syncing = false, ca
   const [isEditing, setIsEditing] = useState(false);
   const [patching, setPatching] = useState(false);
 
+  // Tabs: 'overview' | 'history' | 'upcoming' | 'notes'
+  const [activeTab, setActiveTab] = useState('overview');
+  const [timelineData, setTimelineData] = useState(null);
+  const [loadingTimeline, setLoadingTimeline] = useState(false);
+  const [sortOrder, setSortOrder] = useState('DESC');
+  const [historyFilter, setHistoryFilter] = useState('all');
+  const [newNote, setNewNote] = useState('');
+  const [savingNote, setSavingNote] = useState(false);
+  const [reschedulingId, setReschedulingId] = useState(null);
+  const [rescheduleDate, setRescheduleDate] = useState('');
+  const [updatingFollowup, setUpdatingFollowup] = useState(false);
+
+  const loadTimeline = useCallback(async () => {
+    if (!intel?.id) return;
+    setLoadingTimeline(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/training/intel/${encodeURIComponent(intel.id)}/timeline?sort=${sortOrder.toLowerCase()}`);
+      const json = await res.json();
+      if (json.success && json.data) {
+        setTimelineData(json.data);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLoadingTimeline(false);
+    }
+  }, [intel?.id, sortOrder]);
+
+  useEffect(() => {
+    if (activeTab !== 'overview' && !timelineData) {
+      loadTimeline();
+    }
+  }, [activeTab, timelineData, loadTimeline]);
+
   if (!intel) {
     return (
       <div style={{ padding: '1rem', background: '#f8fafc', borderRadius: '12px', border: '1px dashed #cbd5e1', fontSize: '0.85rem', color: '#64748b', textAlign: 'center' }}>
@@ -240,6 +274,85 @@ export default function ClientIntelCard({ intel, onSyncZoho, syncing = false, ca
     }
   }
 
+  async function handleAddNote(e) {
+    e.preventDefault();
+    if (!newNote.trim() || !intel?.id) return;
+    setSavingNote(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/training/intel/${encodeURIComponent(intel.id)}/notes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note: newNote, author: 'BD Executive' }),
+      });
+      const json = await res.json();
+      if (json.success) {
+        setNewNote('');
+        loadTimeline();
+      }
+    } catch {
+      // ignore
+    } finally {
+      setSavingNote(false);
+    }
+  }
+
+  async function handleMarkFollowupDone(followupId) {
+    try {
+      setUpdatingFollowup(true);
+      await fetch(`${API_BASE}/api/training/intel/followups/${encodeURIComponent(followupId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'done' }),
+      });
+      loadTimeline();
+    } catch {
+      // ignore
+    } finally {
+      setUpdatingFollowup(false);
+    }
+  }
+
+  async function handleRescheduleFollowup(followupId) {
+    if (!rescheduleDate) return;
+    try {
+      setUpdatingFollowup(true);
+      await fetch(`${API_BASE}/api/training/intel/followups/${encodeURIComponent(followupId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          due_at: new Date(rescheduleDate).toISOString(),
+          status: 'rescheduled',
+          date_confidence: 'explicit',
+        }),
+      });
+      setReschedulingId(null);
+      setRescheduleDate('');
+      loadTimeline();
+    } catch {
+      // ignore
+    } finally {
+      setUpdatingFollowup(false);
+    }
+  }
+
+  // Filter history calls
+  const filteredCalls = (timelineData?.calls || []).filter((c) => {
+    if (historyFilter === 'all') return true;
+    if (!c.created_at) return false;
+    const callTime = new Date(c.created_at).getTime();
+    const now = Date.now();
+    if (historyFilter === 'today') {
+      return now - callTime <= 24 * 60 * 60 * 1000;
+    }
+    if (historyFilter === '7days') {
+      return now - callTime <= 7 * 24 * 60 * 60 * 1000;
+    }
+    if (historyFilter === '30days') {
+      return now - callTime <= 30 * 24 * 60 * 60 * 1000;
+    }
+    return true;
+  });
+
   return (
     <div
       style={{
@@ -250,7 +363,7 @@ export default function ClientIntelCard({ intel, onSyncZoho, syncing = false, ca
         boxShadow: '0 4px 12px rgba(15, 23, 42, 0.05)',
         display: 'flex',
         flexDirection: 'column',
-        gap: '1rem',
+        gap: '0.9rem',
         position: 'relative',
       }}
     >
@@ -297,166 +410,628 @@ export default function ClientIntelCard({ intel, onSyncZoho, syncing = false, ca
         </div>
       </div>
 
-      {/* 3-Panel Grid */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
-          gap: '1rem',
-        }}
-      >
-        {/* PANEL A: Company Profile */}
-        <div
+      {/* Tabs Navigation */}
+      <div style={{ display: 'flex', gap: '0.4rem', borderBottom: '1px solid #e2e8f0', paddingBottom: '0.5rem' }}>
+        <button
+          type="button"
+          onClick={() => setActiveTab('overview')}
           style={{
-            background: '#f8fafc',
-            border: '1px solid #e2e8f0',
-            borderRadius: '12px',
-            padding: '1rem',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '0.6rem',
+            padding: '0.4rem 0.85rem',
+            borderRadius: '8px',
+            fontSize: '0.82rem',
+            fontWeight: 700,
+            border: activeTab === 'overview' ? '1px solid #2563eb' : '1px solid transparent',
+            background: activeTab === 'overview' ? '#eff6ff' : 'transparent',
+            color: activeTab === 'overview' ? '#1d4ed8' : '#64748b',
+            cursor: 'pointer',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', borderBottom: '1px solid #e2e8f0', paddingBottom: '0.45rem' }}>
-            <span style={{ fontSize: '1.05rem' }}>🏢</span>
-            <strong style={{ fontSize: '0.9rem', color: '#1e293b' }}>A. Company Profile</strong>
-            <span style={{ fontSize: '0.68rem', color: '#15803d', fontWeight: 700, marginLeft: 'auto', background: '#dcfce7', padding: '0.1rem 0.4rem', borderRadius: '4px' }}>
-              Official Data
-            </span>
-          </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem', fontSize: '0.82rem' }}>
-            <FieldDisplay label="Company Name" field={secA?.company_name} />
-            <FieldDisplay label="CIN" field={secA?.cin} />
-            <FieldDisplay label="Annual Turnover" field={secA?.annual_turnover} />
-            <FieldDisplay label="Company Type" field={secA?.company_type} />
-            <FieldDisplay label="Employee Count" field={secA?.employee_count} />
-            <FieldDisplay label="Website" field={secA?.website} isLink />
-            <FieldDisplay label="Company Email" field={secA?.company_email} />
-            <FieldDisplay label="Company Phone" field={secA?.company_phone} />
-
-            <div style={{ gridColumn: 'span 2' }}>
-              <FieldDisplay label="Location / Registered Address" field={secA?.registered_address || secA?.location || secA?.state} />
-            </div>
-
-            <div style={{ gridColumn: 'span 2' }}>
-              <FieldDisplay label="Industry" field={secA?.industry} />
-            </div>
-
-            {secA?.business_category ? (
-              <div style={{ gridColumn: 'span 2' }}>
-                <FieldDisplay label="Business Category" field={secA?.business_category} />
-              </div>
-            ) : null}
-          </div>
-        </div>
-
-        {/* PANEL B: Contact Person Profile */}
-        <div
+          🏢 360° Overview
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('history');
+            loadTimeline();
+          }}
           style={{
-            background: '#f8fafc',
-            border: '1px solid #e2e8f0',
-            borderRadius: '12px',
-            padding: '1rem',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '0.6rem',
+            padding: '0.4rem 0.85rem',
+            borderRadius: '8px',
+            fontSize: '0.82rem',
+            fontWeight: 700,
+            border: activeTab === 'history' ? '1px solid #2563eb' : '1px solid transparent',
+            background: activeTab === 'history' ? '#eff6ff' : 'transparent',
+            color: activeTab === 'history' ? '#1d4ed8' : '#64748b',
+            cursor: 'pointer',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', borderBottom: '1px solid #e2e8f0', paddingBottom: '0.45rem' }}>
-            <span style={{ fontSize: '1.05rem' }}>👤</span>
-            <strong style={{ fontSize: '0.9rem', color: '#1e293b' }}>B. Contact Person Profile</strong>
-            <span style={{ fontSize: '0.68rem', color: '#64748b', marginLeft: 'auto' }}>
-              {secB ? 'Evidence-Backed Call Speech' : 'Pre-Pitch'}
-            </span>
-          </div>
+          📜 Call History ({timelineData?.calls?.length ?? (intel.last_interaction ? '1' : '0')})
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('upcoming');
+            loadTimeline();
+          }}
+          style={{
+            padding: '0.4rem 0.85rem',
+            borderRadius: '8px',
+            fontSize: '0.82rem',
+            fontWeight: 700,
+            border: activeTab === 'upcoming' ? '1px solid #2563eb' : '1px solid transparent',
+            background: activeTab === 'upcoming' ? '#eff6ff' : 'transparent',
+            color: activeTab === 'upcoming' ? '#1d4ed8' : '#64748b',
+            cursor: 'pointer',
+          }}
+        >
+          ⏰ Follow-ups ({timelineData?.followups?.length ?? (intel.next_followup ? '1' : '0')})
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('notes');
+            loadTimeline();
+          }}
+          style={{
+            padding: '0.4rem 0.85rem',
+            borderRadius: '8px',
+            fontSize: '0.82rem',
+            fontWeight: 700,
+            border: activeTab === 'notes' ? '1px solid #2563eb' : '1px solid transparent',
+            background: activeTab === 'notes' ? '#eff6ff' : 'transparent',
+            color: activeTab === 'notes' ? '#1d4ed8' : '#64748b',
+            cursor: 'pointer',
+          }}
+        >
+          📝 Notes ({timelineData?.notes?.length ?? 0})
+        </button>
+      </div>
 
-          {secB ? (
+      {/* TAB 1: OVERVIEW (Existing 3-panel profile) */}
+      {activeTab === 'overview' ? (
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
+            gap: '1rem',
+          }}
+        >
+          {/* PANEL A: Company Profile */}
+          <div
+            style={{
+              background: '#f8fafc',
+              border: '1px solid #e2e8f0',
+              borderRadius: '12px',
+              padding: '1rem',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.6rem',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', borderBottom: '1px solid #e2e8f0', paddingBottom: '0.45rem' }}>
+              <span style={{ fontSize: '1.05rem' }}>🏢</span>
+              <strong style={{ fontSize: '0.9rem', color: '#1e293b' }}>A. Company Profile</strong>
+              <span style={{ fontSize: '0.68rem', color: '#15803d', fontWeight: 700, marginLeft: 'auto', background: '#dcfce7', padding: '0.1rem 0.4rem', borderRadius: '4px' }}>
+                Official Data
+              </span>
+            </div>
+
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem', fontSize: '0.82rem' }}>
-              <FieldDisplay label="Contact Name" field={secB.contact_name} fallback="Not mentioned in call" onShowEvidence={setActiveEvidence} />
-              <FieldDisplay label="Designation" field={secB.designation || secB.contact_designation} fallback="Not stated" onShowEvidence={setActiveEvidence} />
-              <FieldDisplay label="Department" field={secB.department || secB.contact_department} fallback="Not stated" onShowEvidence={setActiveEvidence} />
-              <FieldDisplay label="Company Headcount" field={secB.company_headcount || secA?.employee_count} fallback="Not available" onShowEvidence={setActiveEvidence} />
-              <FieldDisplay label="Phone" field={secB.phone || secB.contact_phone} fallback="Not stated" onShowEvidence={setActiveEvidence} />
-              <FieldDisplay label="Email" field={secB.email || secB.contact_email} fallback="Not stated" onShowEvidence={setActiveEvidence} />
-              <FieldDisplay label="Seniority" field={secB.seniority} fallback="Not stated" onShowEvidence={setActiveEvidence} />
-              <FieldDisplay label="Decision Authority" field={secB.decision_authority || secB.decision_maker} fallback="Not stated" onShowEvidence={setActiveEvidence} />
-            </div>
-          ) : (
-            <div style={{ padding: '2rem 1rem', textAlign: 'center', color: '#94a3b8', fontSize: '0.84rem' }}>
-              <div style={{ fontSize: '1.4rem', marginBottom: '0.3rem' }}>📞</div>
-              <strong style={{ color: '#64748b' }}>No call analysed yet</strong>
-              <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.74rem' }}>
-                Contact details will populate automatically after BD executive dials this client.
-              </p>
-            </div>
-          )}
-        </div>
+              <FieldDisplay label="Company Name" field={secA?.company_name} />
+              <FieldDisplay label="CIN" field={secA?.cin} />
+              <FieldDisplay label="Annual Turnover" field={secA?.annual_turnover} />
+              <FieldDisplay label="Company Type" field={secA?.company_type} />
+              <FieldDisplay label="Employee Count" field={secA?.employee_count} />
+              <FieldDisplay label="Website" field={secA?.website} isLink />
+              <FieldDisplay label="Company Email" field={secA?.company_email} />
+              <FieldDisplay label="Company Phone" field={secA?.company_phone} />
 
-        {/* PANEL C: Sales Intelligence */}
-        <div
-          style={{
-            background: '#f8fafc',
-            border: '1px solid #e2e8f0',
-            borderRadius: '12px',
-            padding: '1rem',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '0.6rem',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', borderBottom: '1px solid #e2e8f0', paddingBottom: '0.45rem' }}>
-            <span style={{ fontSize: '1.05rem' }}>🎯</span>
-            <strong style={{ fontSize: '0.9rem', color: '#1e293b' }}>C. Sales Intelligence</strong>
-            {tb ? (
-              <span
-                style={{
-                  marginLeft: 'auto',
-                  fontSize: '0.72rem',
-                  fontWeight: 800,
-                  padding: '0.15rem 0.5rem',
-                  borderRadius: '6px',
-                  background: tb.bg,
-                  color: tb.text,
-                  border: `1px solid ${tb.border}`,
-                }}
-              >
-                {tb.icon} {tb.label}
-              </span>
-            ) : (
+              <div style={{ gridColumn: 'span 2' }}>
+                <FieldDisplay label="Location / Registered Address" field={secA?.registered_address || secA?.location || secA?.state} />
+              </div>
+
+              <div style={{ gridColumn: 'span 2' }}>
+                <FieldDisplay label="Industry" field={secA?.industry} />
+              </div>
+
+              {secA?.business_category ? (
+                <div style={{ gridColumn: 'span 2' }}>
+                  <FieldDisplay label="Business Category" field={secA?.business_category} />
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          {/* PANEL B: Contact Person Profile */}
+          <div
+            style={{
+              background: '#f8fafc',
+              border: '1px solid #e2e8f0',
+              borderRadius: '12px',
+              padding: '1rem',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.6rem',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', borderBottom: '1px solid #e2e8f0', paddingBottom: '0.45rem' }}>
+              <span style={{ fontSize: '1.05rem' }}>👤</span>
+              <strong style={{ fontSize: '0.9rem', color: '#1e293b' }}>B. Contact Person Profile</strong>
               <span style={{ fontSize: '0.68rem', color: '#64748b', marginLeft: 'auto' }}>
-                {secC ? 'Call Intelligence' : 'Pre-Pitch'}
+                {secB ? 'Evidence-Backed Call Speech' : 'Pre-Pitch'}
               </span>
+            </div>
+
+            {secB ? (
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem', fontSize: '0.82rem' }}>
+                <FieldDisplay label="Contact Name" field={secB.contact_name} fallback="Not mentioned in call" onShowEvidence={setActiveEvidence} />
+                <FieldDisplay label="Designation" field={secB.designation || secB.contact_designation} fallback="Not stated" onShowEvidence={setActiveEvidence} />
+                <FieldDisplay label="Department" field={secB.department || secB.contact_department} fallback="Not stated" onShowEvidence={setActiveEvidence} />
+                <FieldDisplay label="Company Headcount" field={secB.company_headcount || secA?.employee_count} fallback="Not available" onShowEvidence={setActiveEvidence} />
+                <FieldDisplay label="Phone" field={secB.phone || secB.contact_phone} fallback="Not stated" onShowEvidence={setActiveEvidence} />
+                <FieldDisplay label="Email" field={secB.email || secB.contact_email} fallback="Not stated" onShowEvidence={setActiveEvidence} />
+                <FieldDisplay label="Seniority" field={secB.seniority} fallback="Not stated" onShowEvidence={setActiveEvidence} />
+                <FieldDisplay label="Decision Authority" field={secB.decision_authority || secB.decision_maker} fallback="Not stated" onShowEvidence={setActiveEvidence} />
+              </div>
+            ) : (
+              <div style={{ padding: '2rem 1rem', textAlign: 'center', color: '#94a3b8', fontSize: '0.84rem' }}>
+                <div style={{ fontSize: '1.4rem', marginBottom: '0.3rem' }}>📞</div>
+                <strong style={{ color: '#64748b' }}>No call analysed yet</strong>
+                <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.74rem' }}>
+                  Contact details will populate automatically after BD executive dials this client.
+                </p>
+              </div>
             )}
           </div>
 
-          {secC ? (
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem', fontSize: '0.82rem' }}>
-              <FieldDisplay label="Lead Source" field={secC.lead_source} fallback="Calling" />
-              <FieldDisplay label="Current Vendor" field={secC.current_vendor} fallback="Not disclosed" onShowEvidence={setActiveEvidence} />
-              <div style={{ gridColumn: 'span 2' }}>
-                <FieldDisplay label="Client Requirement" field={secC.client_requirement} fallback="Not mentioned in call" onShowEvidence={setActiveEvidence} />
+          {/* PANEL C: Sales Intelligence */}
+          <div
+            style={{
+              background: '#f8fafc',
+              border: '1px solid #e2e8f0',
+              borderRadius: '12px',
+              padding: '1rem',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.6rem',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', borderBottom: '1px solid #e2e8f0', paddingBottom: '0.45rem' }}>
+              <span style={{ fontSize: '1.05rem' }}>🎯</span>
+              <strong style={{ fontSize: '0.9rem', color: '#1e293b' }}>C. Sales Intelligence</strong>
+              {tb ? (
+                <span
+                  style={{
+                    marginLeft: 'auto',
+                    fontSize: '0.72rem',
+                    fontWeight: 800,
+                    padding: '0.15rem 0.5rem',
+                    borderRadius: '6px',
+                    background: tb.bg,
+                    color: tb.text,
+                    border: `1px solid ${tb.border}`,
+                  }}
+                >
+                  {tb.icon} {tb.label}
+                </span>
+              ) : (
+                <span style={{ fontSize: '0.68rem', color: '#64748b', marginLeft: 'auto' }}>
+                  {secC ? 'Call Intelligence' : 'Pre-Pitch'}
+                </span>
+              )}
+            </div>
+
+            {secC ? (
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem', fontSize: '0.82rem' }}>
+                <FieldDisplay label="Lead Source" field={secC.lead_source} fallback="Calling" />
+                <FieldDisplay label="Current Vendor" field={secC.current_vendor} fallback="Not disclosed" onShowEvidence={setActiveEvidence} />
+                <div style={{ gridColumn: 'span 2' }}>
+                  <FieldDisplay label="Client Requirement" field={secC.client_requirement} fallback="Not mentioned in call" onShowEvidence={setActiveEvidence} />
+                </div>
+                <div style={{ gridColumn: 'span 2' }}>
+                  <FieldDisplay label="Main Problem" field={secC.main_problem} fallback="Not stated" onShowEvidence={setActiveEvidence} />
+                </div>
+                <FieldDisplay label="Budget" field={secC.budget} fallback="Not disclosed" onShowEvidence={setActiveEvidence} />
+                <FieldDisplay label="Last Interaction" field={secC.last_interaction} fallback="None" />
+                <div style={{ gridColumn: 'span 2' }}>
+                  <FieldDisplay label="Next Follow-up" field={secC.next_followup} fallback="Not scheduled" onShowEvidence={setActiveEvidence} />
+                </div>
               </div>
-              <div style={{ gridColumn: 'span 2' }}>
-                <FieldDisplay label="Main Problem" field={secC.main_problem} fallback="Not stated" onShowEvidence={setActiveEvidence} />
+            ) : (
+              <div style={{ padding: '2rem 1rem', textAlign: 'center', color: '#94a3b8', fontSize: '0.84rem' }}>
+                <div style={{ fontSize: '1.4rem', marginBottom: '0.3rem' }}>🎯</div>
+                <strong style={{ color: '#64748b' }}>No call analysed yet</strong>
+                <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.74rem' }}>
+                  Pain points, requirement & budget will emerge from call analysis.
+                </p>
               </div>
-              <FieldDisplay label="Budget" field={secC.budget} fallback="Not disclosed" onShowEvidence={setActiveEvidence} />
-              <FieldDisplay label="Last Interaction" field={secC.last_interaction} fallback="None" />
-              <div style={{ gridColumn: 'span 2' }}>
-                <FieldDisplay label="Next Follow-up" field={secC.next_followup} fallback="Not scheduled" onShowEvidence={setActiveEvidence} />
-              </div>
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {/* TAB 2: CALL HISTORY & TIMELINE */}
+      {activeTab === 'history' ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          {/* Controls bar */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+            <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
+              <span style={{ fontSize: '0.78rem', color: '#64748b', fontWeight: 600 }}>Filter:</span>
+              {['all', 'today', '7days', '30days'].map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => setHistoryFilter(f)}
+                  style={{
+                    fontSize: '0.72rem',
+                    padding: '0.15rem 0.5rem',
+                    borderRadius: '4px',
+                    border: historyFilter === f ? '1px solid #2563eb' : '1px solid #cbd5e1',
+                    background: historyFilter === f ? '#eff6ff' : '#f8fafc',
+                    color: historyFilter === f ? '#1d4ed8' : '#475569',
+                    cursor: 'pointer',
+                  }}
+                >
+                  {f === 'all' ? 'All Time' : f === 'today' ? 'Today' : f === '7days' ? 'Last 7 Days' : 'Last 30 Days'}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              className="ghost-button"
+              onClick={() => setSortOrder((prev) => (prev === 'DESC' ? 'ASC' : 'DESC'))}
+              style={{ fontSize: '0.76rem', padding: '0.25rem 0.6rem' }}
+            >
+              ⇅ Sort: {sortOrder === 'DESC' ? 'Newest First' : 'Oldest First'}
+            </button>
+          </div>
+
+          {loadingTimeline ? (
+            <div style={{ padding: '2rem', textAlign: 'center', color: '#64748b', fontSize: '0.85rem' }}>
+              Loading call timeline...
+            </div>
+          ) : filteredCalls.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
+              {filteredCalls.map((call, idx) => {
+                const callDate = call.created_at
+                  ? new Date(call.created_at).toLocaleString('en-IN', {
+                      day: '2-digit',
+                      month: 'short',
+                      year: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })
+                  : 'Date unknown';
+
+                const durationMin = call.duration_seconds
+                  ? `${Math.floor(call.duration_seconds / 60)}m ${call.duration_seconds % 60}s`
+                  : 'N/A';
+
+                return (
+                  <div
+                    key={call.id || idx}
+                    style={{
+                      background: '#f8fafc',
+                      border: '1px solid #e2e8f0',
+                      borderRadius: '10px',
+                      padding: '0.9rem',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.55rem',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                        <span style={{ fontSize: '0.95rem' }}>📞</span>
+                        <strong style={{ fontSize: '0.88rem', color: '#0f172a' }}>{callDate}</strong>
+                        <span style={{ fontSize: '0.72rem', background: '#e2e8f0', padding: '0.1rem 0.45rem', borderRadius: '4px', color: '#334155' }}>
+                          ⏱️ {durationMin}
+                        </span>
+                        <span style={{ fontSize: '0.72rem', background: '#f1f5f9', padding: '0.1rem 0.45rem', borderRadius: '4px', color: '#475569' }}>
+                          👤 {call.executive_name || 'BD Executive'}
+                        </span>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center' }}>
+                        {call.transcript_status === 'available' ? (
+                          <span style={{ fontSize: '0.68rem', background: '#dcfce7', color: '#15803d', fontWeight: 700, padding: '0.1rem 0.45rem', borderRadius: '4px' }}>
+                            ✓ Call Evidence
+                          </span>
+                        ) : (
+                          <span style={{ fontSize: '0.68rem', background: '#fee2e2', color: '#991b1b', fontWeight: 600, padding: '0.1rem 0.45rem', borderRadius: '4px' }}>
+                            🔇 Transcript Missing
+                          </span>
+                        )}
+                        {call.sentiment ? (
+                          <span style={{ fontSize: '0.68rem', background: '#f1f5f9', color: '#334155', padding: '0.1rem 0.45rem', borderRadius: '4px' }}>
+                            {call.sentiment}
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    {/* 2-3 Line Summary */}
+                    {call.summary ? (
+                      <div style={{ fontSize: '0.82rem', color: '#334155', lineHeight: 1.45, background: '#ffffff', padding: '0.6rem 0.75rem', borderRadius: '6px', border: '1px solid #f1f5f9' }}>
+                        {call.summary}
+                      </div>
+                    ) : null}
+
+                    {/* Key Facts Extracted */}
+                    <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', fontSize: '0.76rem' }}>
+                      {call.extractions?.['sales_intelligence.client_requirement'] ? (
+                        <span style={{ background: '#ecfdf5', color: '#065f46', padding: '0.15rem 0.45rem', borderRadius: '4px' }}>
+                          🎯 Need: {call.extractions['sales_intelligence.client_requirement']}
+                        </span>
+                      ) : null}
+                      {call.extractions?.['sales_intelligence.main_problem'] ? (
+                        <span style={{ background: '#fef3c7', color: '#92400e', padding: '0.15rem 0.45rem', borderRadius: '4px' }}>
+                          ⚠️ Pain: {call.extractions['sales_intelligence.main_problem']}
+                        </span>
+                      ) : null}
+                      {call.extractions?.['sales_intelligence.budget'] ? (
+                        <span style={{ background: '#eff6ff', color: '#1e40af', padding: '0.15rem 0.45rem', borderRadius: '4px' }}>
+                          💰 Budget: {call.extractions['sales_intelligence.budget']}
+                        </span>
+                      ) : null}
+                      {call.promise && call.promise !== 'No firm promise' ? (
+                        <span style={{ background: '#fdf2f8', color: '#9d174d', padding: '0.15rem 0.45rem', borderRadius: '4px' }}>
+                          🤝 Promise: {call.promise}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           ) : (
-            <div style={{ padding: '2rem 1rem', textAlign: 'center', color: '#94a3b8', fontSize: '0.84rem' }}>
-              <div style={{ fontSize: '1.4rem', marginBottom: '0.3rem' }}>🎯</div>
-              <strong style={{ color: '#64748b' }}>No call analysed yet</strong>
-              <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.74rem' }}>
-                Pain points, requirement & budget will emerge from call analysis.
+            <div style={{ padding: '2rem 1rem', textAlign: 'center', color: '#94a3b8', fontSize: '0.85rem' }}>
+              <div style={{ fontSize: '1.6rem', marginBottom: '0.3rem' }}>📜</div>
+              <strong>No call history recorded yet</strong>
+              <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.76rem' }}>
+                Completed calls dialed to this client will be recorded automatically here.
+              </p>
+            </div>
+          )}
+
+          {/* Field Changes Audit Log */}
+          {timelineData?.fieldChanges && timelineData.fieldChanges.length > 0 ? (
+            <div style={{ borderTop: '1px solid #e2e8f0', paddingTop: '0.8rem', marginTop: '0.4rem' }}>
+              <strong style={{ fontSize: '0.84rem', color: '#0f172a', display: 'block', marginBottom: '0.4rem' }}>
+                🔄 Field Change Audit Log ({timelineData.fieldChanges.length})
+              </strong>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                {timelineData.fieldChanges.map((fc) => (
+                  <div
+                    key={fc.id}
+                    style={{
+                      fontSize: '0.76rem',
+                      background: '#f8fafc',
+                      padding: '0.4rem 0.65rem',
+                      borderRadius: '6px',
+                      border: '1px solid #e2e8f0',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                    }}
+                  >
+                    <span>
+                      <strong style={{ color: '#0f172a' }}>{fc.field_name}</strong> updated: <span style={{ textDecoration: 'line-through', color: '#94a3b8' }}>{fc.old_value || 'None'}</span> → <strong style={{ color: '#16a34a' }}>{fc.new_value}</strong>
+                    </span>
+                    <span style={{ fontSize: '0.68rem', color: '#64748b' }}>
+                      {new Date(fc.changed_at).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })} ({fc.changed_by})
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* TAB 3: UPCOMING FOLLOW-UPS */}
+      {activeTab === 'upcoming' ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
+          {loadingTimeline ? (
+            <div style={{ padding: '2rem', textAlign: 'center', color: '#64748b', fontSize: '0.85rem' }}>
+              Loading follow-ups...
+            </div>
+          ) : timelineData?.followups && timelineData.followups.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+              {timelineData.followups.map((fol) => {
+                const isOverdue = fol.due_at && new Date(fol.due_at).getTime() < Date.now() && fol.status === 'pending';
+                const formattedDue = fol.due_at
+                  ? new Date(fol.due_at).toLocaleString('en-IN', {
+                      day: '2-digit',
+                      month: 'short',
+                      year: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })
+                  : 'Date not confirmed';
+
+                return (
+                  <div
+                    key={fol.id}
+                    style={{
+                      background: isOverdue ? '#fef2f2' : fol.status === 'done' ? '#f0fdf4' : '#f8fafc',
+                      border: `1px solid ${isOverdue ? '#fecaca' : fol.status === 'done' ? '#bbf7d0' : '#e2e8f0'}`,
+                      borderRadius: '10px',
+                      padding: '0.85rem',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.45rem',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.35rem' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                        <span style={{ fontSize: '0.95rem' }}>{isOverdue ? '🚨' : fol.status === 'done' ? '✅' : '⏰'}</span>
+                        <strong style={{ fontSize: '0.88rem', color: isOverdue ? '#991b1b' : '#0f172a' }}>
+                          {fol.action}
+                        </strong>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center' }}>
+                        <span
+                          style={{
+                            fontSize: '0.68rem',
+                            padding: '0.1rem 0.45rem',
+                            borderRadius: '4px',
+                            fontWeight: 700,
+                            background: fol.status === 'done' ? '#dcfce7' : isOverdue ? '#fee2e2' : '#eff6ff',
+                            color: fol.status === 'done' ? '#15803d' : isOverdue ? '#991b1b' : '#1d4ed8',
+                          }}
+                        >
+                          {fol.status === 'done' ? 'COMPLETED' : isOverdue ? 'OVERDUE' : 'PENDING'}
+                        </span>
+                        <span style={{ fontSize: '0.68rem', background: '#e2e8f0', color: '#334155', padding: '0.1rem 0.4rem', borderRadius: '4px' }}>
+                          {fol.date_confidence === 'explicit' ? 'Explicit Date' : fol.date_confidence === 'relative_converted' ? 'Relative Converted' : 'Date Not Confirmed'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem', fontSize: '0.78rem', color: '#64748b' }}>
+                      <span>
+                        Due: <strong style={{ color: isOverdue ? '#b91c1c' : '#1e293b' }}>{formattedDue}</strong>
+                      </span>
+                      {fol.assigned_to ? <span>Assigned to: <strong>{fol.assigned_to}</strong></span> : null}
+                    </div>
+
+                    {fol.original_quote ? (
+                      <div style={{ fontSize: '0.75rem', fontStyle: 'italic', color: '#475569', background: 'rgba(255,255,255,0.7)', padding: '0.3rem 0.55rem', borderRadius: '4px' }}>
+                        "{fol.original_quote}"
+                      </div>
+                    ) : null}
+
+                    {/* Actions */}
+                    {fol.status !== 'done' ? (
+                      <div style={{ display: 'flex', gap: '0.45rem', marginTop: '0.2rem', alignItems: 'center' }}>
+                        <button
+                          type="button"
+                          disabled={updatingFollowup}
+                          onClick={() => handleMarkFollowupDone(fol.id)}
+                          style={{
+                            fontSize: '0.74rem',
+                            padding: '0.25rem 0.6rem',
+                            background: '#16a34a',
+                            color: '#ffffff',
+                            border: 'none',
+                            borderRadius: '6px',
+                            cursor: 'pointer',
+                            fontWeight: 600,
+                          }}
+                        >
+                          ✓ Mark Done
+                        </button>
+
+                        {reschedulingId === fol.id ? (
+                          <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center' }}>
+                            <input
+                              type="datetime-local"
+                              value={rescheduleDate}
+                              onChange={(e) => setRescheduleDate(e.target.value)}
+                              style={{ padding: '0.2rem 0.45rem', fontSize: '0.74rem', borderRadius: '4px', border: '1px solid #cbd5e1' }}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleRescheduleFollowup(fol.id)}
+                              style={{ padding: '0.2rem 0.5rem', fontSize: '0.74rem', background: '#2563eb', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer' }}
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setReschedulingId(null)}
+                              style={{ padding: '0.2rem 0.4rem', fontSize: '0.74rem', background: '#f1f5f9', border: 'none', borderRadius: '4px', cursor: 'pointer' }}
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReschedulingId(fol.id);
+                              setRescheduleDate(fol.due_at ? fol.due_at.slice(0, 16) : '');
+                            }}
+                            className="ghost-button"
+                            style={{ fontSize: '0.74rem', padding: '0.2rem 0.55rem' }}
+                          >
+                            🗓️ Reschedule
+                          </button>
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div style={{ padding: '2rem 1rem', textAlign: 'center', color: '#94a3b8', fontSize: '0.85rem' }}>
+              <div style={{ fontSize: '1.6rem', marginBottom: '0.3rem' }}>⏰</div>
+              <strong>No upcoming follow-ups</strong>
+              <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.76rem' }}>
+                Follow-ups will be scheduled automatically when BD executives agree on next steps in calls.
               </p>
             </div>
           )}
         </div>
-      </div>
+      ) : null}
+
+      {/* TAB 4: NOTES */}
+      {activeTab === 'notes' ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+          <form onSubmit={handleAddNote} style={{ display: 'flex', gap: '0.5rem' }}>
+            <input
+              type="text"
+              placeholder="Add internal BD note for this client..."
+              value={newNote}
+              onChange={(e) => setNewNote(e.target.value)}
+              style={{ flex: 1, padding: '0.45rem 0.75rem', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.84rem' }}
+            />
+            <button
+              type="submit"
+              disabled={savingNote || !newNote.trim()}
+              className="primary-button"
+              style={{ fontSize: '0.8rem', padding: '0.45rem 0.95rem' }}
+            >
+              {savingNote ? 'Adding...' : '➕ Add Note'}
+            </button>
+          </form>
+
+          {loadingTimeline ? (
+            <div style={{ padding: '1.5rem', textAlign: 'center', color: '#64748b', fontSize: '0.85rem' }}>
+              Loading notes...
+            </div>
+          ) : timelineData?.notes && timelineData.notes.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+              {timelineData.notes.map((n) => (
+                <div
+                  key={n.id}
+                  style={{
+                    background: '#f8fafc',
+                    border: '1px solid #e2e8f0',
+                    borderRadius: '8px',
+                    padding: '0.7rem 0.9rem',
+                    fontSize: '0.82rem',
+                  }}
+                >
+                  <div style={{ color: '#1e293b', marginBottom: '0.25rem' }}>{n.note}</div>
+                  <div style={{ fontSize: '0.7rem', color: '#64748b', display: 'flex', justifyContent: 'space-between' }}>
+                    <span>By: <strong>{n.author}</strong></span>
+                    <span>{new Date(n.created_at).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div style={{ padding: '1.5rem 1rem', textAlign: 'center', color: '#94a3b8', fontSize: '0.82rem' }}>
+              No notes added yet. Use the input above to record manual remarks.
+            </div>
+          )}
+        </div>
+      ) : null}
 
       {/* VERBATIM EVIDENCE INSPECTOR MODAL */}
       {activeEvidence ? (

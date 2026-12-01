@@ -5,6 +5,8 @@ import { fileURLToPath } from 'url';
 import initSqlJs from 'sql.js';
 import { runMigrations } from './migrations/index.js';
 import { activities, calls, devices, leads, users } from './seedData.js';
+import { normalizePhoneLast10, toE164India } from './services/phoneFormat.js';
+export { normalizePhoneLast10 };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -63,7 +65,107 @@ function parseCall(row) {
 }
 
 function sanitizePhone(value = '') {
-  return String(value).trim().replace(/\s+/g, '');
+  const raw = String(value).trim().replace(/\s+/g, '');
+  if (!raw) return '';
+  const last10 = normalizePhoneLast10(raw);
+  if (last10) return toE164India(raw) || `+91${last10}`;
+  return raw;
+}
+
+function isPlaceholderLabel(value = '') {
+  const clean = String(value || '').trim();
+  if (!clean) return true;
+  if (/^(?:na(?:\s+na)*|n\/a|none|nil|null|undefined|-+|\.+)$/i.test(clean)) {
+    return true;
+  }
+  if (/^(new prospect|unknown client|unknown|prospect|prospective client|target enterprise|unnamed company|not available|not disclosed|not mentioned.*)$/i.test(clean)) {
+    return true;
+  }
+  if (/^(prospect|client)\s*\(?\+?\d/i.test(clean)) return true;
+  // Pure digits / phone number stored as name
+  if (/^[\+\d\s\-()]{7,}$/.test(clean)) return true;
+  return false;
+}
+
+export function findLeadByPhone(phone = '') {
+  const raw = sanitizePhone(phone);
+  if (!raw) return null;
+  const exact = get('SELECT * FROM leads WHERE client_phone = ? LIMIT 1', [raw]);
+  if (exact) return exact;
+
+  const last10 = normalizePhoneLast10(raw);
+  if (!last10) return null;
+  const candidates = all('SELECT * FROM leads WHERE client_phone LIKE ?', [`%${last10}`]);
+  return candidates.find((row) => normalizePhoneLast10(row.client_phone) === last10) || null;
+}
+
+export function findZohoAccountByPhone(phone = '') {
+  const last10 = normalizePhoneLast10(phone);
+  if (!last10) return null;
+  const candidates = all('SELECT * FROM zoho_accounts WHERE phone LIKE ?', [`%${last10}`]);
+  return candidates.find((row) => normalizePhoneLast10(row.phone) === last10) || null;
+}
+
+export function resolvePhoneIdentity(phone = '') {
+  const last10 = normalizePhoneLast10(phone);
+  if (!last10) return { normalizedPhone: '', formattedPhone: null, companyName: null, contactName: null, leadId: null, email: null };
+
+  const formattedPhone = toE164India(phone) || `+91${last10}`;
+  const zohoAcct = findZohoAccountByPhone(phone);
+  const lead = findLeadByPhone(phone);
+
+  let companyName = null;
+  let contactName = null;
+
+  if (zohoAcct?.account_name && !isPlaceholderLabel(zohoAcct.account_name)) {
+    companyName = String(zohoAcct.account_name).trim();
+  }
+  if (!companyName && lead?.company && !isPlaceholderLabel(lead.company)) {
+    companyName = String(lead.company).trim();
+  }
+
+  if (lead?.client_name && !isPlaceholderLabel(lead.client_name) && lead.client_name !== companyName) {
+    contactName = String(lead.client_name).trim();
+  }
+
+  // Check any existing analyzed client_intel record for this normalized phone
+  const intelRows = all(
+    'SELECT company_name, contact_name, contact_phone FROM client_intel WHERE contact_phone LIKE ? ORDER BY updated_at DESC LIMIT 5',
+    [`%${last10}`],
+  );
+  for (const row of intelRows) {
+    const rowNorm = normalizePhoneLast10(row.contact_phone);
+    if (rowNorm !== last10) continue;
+    if (!companyName && row.company_name && !isPlaceholderLabel(row.company_name)) {
+      companyName = String(row.company_name).trim();
+    }
+    if (!contactName && row.contact_name && !isPlaceholderLabel(row.contact_name) && row.contact_name !== companyName) {
+      contactName = String(row.contact_name).trim();
+    }
+  }
+
+  return {
+    normalizedPhone: last10,
+    formattedPhone,
+    companyName,
+    contactName,
+    leadId: lead?.id || null,
+    email: lead?.email || null,
+  };
+}
+
+export function saveCallAiAnalysis({ callId, analysisJson, transcriptHash, model = 'gemini', analyzedAt = null } = {}) {
+  if (!callId) return null;
+  const now = analyzedAt || new Date().toISOString();
+  const serialized = typeof analysisJson === 'string' ? analysisJson : JSON.stringify(analysisJson || {});
+  run(
+    `UPDATE calls
+     SET ai_analysis_json = ?, ai_transcript_hash = ?, ai_analyzed_at = ?, ai_model = ?
+     WHERE id = ?`,
+    [serialized, transcriptHash || null, now, model, String(callId).trim()],
+  );
+  persistDb();
+  return getCallById(callId);
 }
 
 export async function initializeDb() {
@@ -134,9 +236,29 @@ export async function initializeDb() {
   runMigrations(db, { persist: persistDb });
 
   const row = get('SELECT COUNT(*) AS count FROM calls');
-  if ((row?.count ?? 0) === 0 && (shouldSeedSampleData || process.env.NODE_ENV !== 'production')) {
+  // Only seed mock data when WORKSPACE_SAMPLE_DATA=true is explicitly set.
+  // Never seed in production or when real Supabase bridge is configured.
+  const hasSupabaseBridge = Boolean(process.env.SUPABASE_BRIDGE_DATABASE_URL?.trim());
+  if ((row?.count ?? 0) === 0 && shouldSeedSampleData && !hasSupabaseBridge) {
     seedLocalData();
   }
+
+  // Permanently purge legacy mock/seed rows when running with real Supabase data or sample data disabled
+  if (hasSupabaseBridge || !shouldSeedSampleData) {
+    const MOCK_CALL_IDS = ['call-01', 'call-02', 'call-03', 'call-04', 'call-05', 'call-06', 'call-07', 'call-08', 'call-09', 'call-10'];
+    const mockPh = MOCK_CALL_IDS.map(() => '?').join(',');
+    run(`DELETE FROM call_extractions WHERE call_id IN (${mockPh})`, MOCK_CALL_IDS);
+    run(`DELETE FROM followups WHERE source_call_id IN (${mockPh}) OR client_id IN (${mockPh})`, [...MOCK_CALL_IDS, ...MOCK_CALL_IDS]);
+    run(`DELETE FROM field_change_log WHERE source_call_id IN (${mockPh}) OR client_id IN (${mockPh})`, [...MOCK_CALL_IDS, ...MOCK_CALL_IDS]);
+    run(`DELETE FROM client_intel WHERE call_id IN (${mockPh}) OR target_id IN (${mockPh})`, [...MOCK_CALL_IDS, ...MOCK_CALL_IDS]);
+    run(`DELETE FROM calls WHERE id IN (${mockPh})`, MOCK_CALL_IDS);
+    run(`DELETE FROM leads WHERE id IN ('lead-1', 'lead-2', 'lead-3')`);
+  }
+
+  // Clean placeholder "NA NA" / "N/A" labels from company_name & contact_name
+  run(`UPDATE client_intel SET company_name = NULL WHERE lower(trim(company_name)) IN ('na', 'na na', 'n/a', 'none', 'nil', 'null', 'unknown', '-')`);
+  run(`UPDATE client_intel SET contact_name = NULL WHERE lower(trim(contact_name)) IN ('na', 'na na', 'n/a', 'none', 'nil', 'null', 'unknown', '-')`);
+  run(`UPDATE leads SET company = '' WHERE lower(trim(company)) IN ('na', 'na na', 'n/a', 'none', 'nil', 'null', 'unknown', '-')`);
 
   // Mark/copy old campaign activities into campaign_events as is_seeded=1 (idempotent).
   backfillSeededCampaignEvents();
@@ -622,7 +744,7 @@ export function resetManyreachTestData() {
 }
 
 
-export function createCompletedCall(payload = {}) {
+export function createCompletedCall(payload = {}, { skipPersist = false } = {}) {
   const clientPhone = sanitizePhone(payload.clientPhone || payload.client_phone || '');
   const email = String(payload.email || '').trim();
   const clientName = String(payload.clientName || payload.client_name || 'New Prospect').trim();
@@ -643,7 +765,7 @@ export function createCompletedCall(payload = {}) {
 
   let lead = null;
   if (clientPhone) {
-    lead = get('SELECT * FROM leads WHERE client_phone = ? LIMIT 1', [clientPhone]);
+    lead = findLeadByPhone(clientPhone);
   }
   if (!lead && email) {
     lead = get('SELECT * FROM leads WHERE email = ? LIMIT 1', [email]);
@@ -654,6 +776,9 @@ export function createCompletedCall(payload = {}) {
   const leadId = lead?.id || `lead-${randomUUID().slice(0, 8)}`;
 
   if (!lead) {
+    const safeLeadCompany = !isPlaceholderLabel(payload.company)
+      ? String(payload.company).trim()
+      : (!isPlaceholderLabel(clientName) ? clientName : '');
     execute(
       `INSERT INTO leads
        (id, client_name, client_phone, email, company, stage, owner_id, hotness, latest_summary, next_action, zoho_url)
@@ -663,7 +788,7 @@ export function createCompletedCall(payload = {}) {
         clientName,
         clientPhone,
         email,
-        payload.company || clientName,
+        safeLeadCompany,
         payload.stage || 'Contacted',
         payload.ownerId || defaultUser?.id || 'u-ambuj',
         payload.hotness || 'warm',
@@ -673,14 +798,19 @@ export function createCompletedCall(payload = {}) {
       ],
     );
   } else {
+    const nextClientName = !isPlaceholderLabel(clientName) ? clientName : lead.client_name;
+    const nextCompany = !isPlaceholderLabel(payload.company)
+      ? String(payload.company).trim()
+      : (lead.company || (!isPlaceholderLabel(clientName) ? clientName : ''));
     execute(
       `UPDATE leads
-       SET client_name = ?, client_phone = ?, email = ?, latest_summary = ?, next_action = ?, stage = COALESCE(?, stage), hotness = COALESCE(?, hotness)
+       SET client_name = ?, client_phone = ?, email = ?, company = ?, latest_summary = ?, next_action = ?, stage = COALESCE(?, stage), hotness = COALESCE(?, hotness)
        WHERE id = ?`,
       [
-        clientName || lead.client_name,
+        nextClientName,
         clientPhone || lead.client_phone,
         email || lead.email,
+        nextCompany,
         summary,
         nextAction,
         payload.stage || null,
@@ -744,7 +874,7 @@ export function createCompletedCall(payload = {}) {
     );
   }
 
-  persistDb();
+  if (!skipPersist) persistDb();
   return getCallById(callId);
 }
 
@@ -758,7 +888,7 @@ export function upsertLeadFromZoho(data) {
     existing = get('SELECT * FROM leads WHERE id = ? LIMIT 1', [id]);
   }
   if (!existing && phone) {
-    existing = get('SELECT * FROM leads WHERE client_phone = ? LIMIT 1', [phone]);
+    existing = findLeadByPhone(phone);
   }
   if (!existing && email) {
     existing = get('SELECT * FROM leads WHERE lower(trim(email)) = ? LIMIT 1', [email]);
@@ -1122,8 +1252,8 @@ function normalizeEmailList(list) {
   const arr = Array.isArray(list)
     ? list
     : String(list || '')
-        .split(/[\s,;]+/)
-        .filter(Boolean);
+      .split(/[\s,;]+/)
+      .filter(Boolean);
   return Array.from(
     new Set(
       arr
@@ -1586,7 +1716,7 @@ export function repairExistingWhatsAppLids() {
           if (phoneDigits.length >= 10 && phoneDigits.length <= 15) {
             lidMap.set(lidDigits, `+${phoneDigits}`);
           }
-        } catch {}
+        } catch { }
       }
     }
 
@@ -2501,11 +2631,11 @@ export function getExecutiveCoachingSummary() {
   const avgOverall =
     evaluations.length > 0
       ? Number(
-          (
-            evaluations.reduce((sum, e) => sum + Number(e.manager_score ?? e.overall_score ?? 0), 0) /
-            evaluations.length
-          ).toFixed(1),
-        )
+        (
+          evaluations.reduce((sum, e) => sum + Number(e.manager_score ?? e.overall_score ?? 0), 0) /
+          evaluations.length
+        ).toFixed(1),
+      )
       : 0;
 
   return {
@@ -2708,7 +2838,7 @@ export function deleteKnowledgeDoc(id) {
 // 360-DEGREE CLIENT INTEL PROFILE (CATEGORIES A, B, C)
 // ==========================================
 
-export function upsertClientIntel(data = {}) {
+export function upsertClientIntel(data = {}, { skipPersist = false } = {}) {
   const targetType = String(data.target_type || data.targetType || 'call').trim();
   const targetId = String(data.target_id || data.targetId || '').trim();
   if (!targetId) throw new Error('target_id is required for client intel');
@@ -2820,7 +2950,7 @@ export function upsertClientIntel(data = {}) {
         existing.id,
       ],
     );
-    persistDb();
+    if (!skipPersist) persistDb();
     return get('SELECT * FROM client_intel WHERE id = ?', [existing.id]);
   }
 
@@ -2873,7 +3003,7 @@ export function upsertClientIntel(data = {}) {
       now,
     ],
   );
-  persistDb();
+  if (!skipPersist) persistDb();
   return get('SELECT * FROM client_intel WHERE id = ?', [id]);
 }
 
@@ -2887,24 +3017,144 @@ export function getClientIntelById(id) {
   return get('SELECT * FROM client_intel WHERE id = ?', [String(id)]);
 }
 
-export function listClientIntel({ limit = 50, search = '', temperature = '' } = {}) {
+export function listClientIntel({ limit = 500, offset = 0, search = '', temperature = '' } = {}) {
   const conditions = ['1=1'];
   const params = [];
 
   if (search) {
-    conditions.push('(company_name LIKE ? OR contact_name LIKE ? OR location LIKE ?)');
-    params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+    conditions.push('(ci.company_name LIKE ? OR ci.contact_name LIKE ? OR ci.location LIKE ? OR ci.contact_phone LIKE ? OR c.client_phone LIKE ? OR c.executive_name LIKE ?)');
+    params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
   }
   if (temperature) {
-    conditions.push('LOWER(lead_temperature) = LOWER(?)');
+    conditions.push('LOWER(ci.lead_temperature) = LOWER(?)');
     params.push(temperature);
   }
 
-  params.push(limit);
+  params.push(limit, offset);
   return all(
-    `SELECT * FROM client_intel WHERE ${conditions.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`,
+    `SELECT ci.*,
+            c.created_at AS call_time,
+            c.executive_name AS call_executive_name,
+            c.duration_seconds AS call_duration_seconds
+     FROM client_intel ci
+     LEFT JOIN calls c ON c.id = COALESCE(NULLIF(ci.call_id, ''), ci.target_id)
+     WHERE ${conditions.join(' AND ')}
+     ORDER BY COALESCE(c.created_at, ci.created_at) DESC
+     LIMIT ? OFFSET ?`,
     params,
   );
+}
+
+export function countClientIntel({ search = '', temperature = '' } = {}) {
+  const conditions = ['1=1'];
+  const params = [];
+
+  if (search) {
+    conditions.push('(ci.company_name LIKE ? OR ci.contact_name LIKE ? OR ci.location LIKE ? OR ci.contact_phone LIKE ? OR c.client_phone LIKE ? OR c.executive_name LIKE ?)');
+    params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
+  }
+  if (temperature) {
+    conditions.push('LOWER(ci.lead_temperature) = LOWER(?)');
+    params.push(temperature);
+  }
+
+  const row = get(
+    `SELECT COUNT(*) AS count
+     FROM client_intel ci
+     LEFT JOIN calls c ON c.id = COALESCE(NULLIF(ci.call_id, ''), ci.target_id)
+     WHERE ${conditions.join(' AND ')}`,
+    params,
+  );
+  return row?.count ?? 0;
+}
+
+/**
+ * Ensures every real completed call in `calls` has a clean baseline client_intel row
+ * (metadata-only with zero fake/guessed data) so all real call dates appear chronologically.
+ */
+export function ensureRealCallsHaveClientIntel({ skipPersist = false } = {}) {
+  const missingCalls = all(
+    `SELECT c.*
+     FROM calls c
+     LEFT JOIN client_intel ci ON ci.target_type = 'call' AND ci.target_id = c.id
+     WHERE ci.id IS NULL
+       AND c.id NOT LIKE 'call-0%'
+       AND c.id != 'call-10'
+       AND c.id NOT LIKE 'sim-call%'
+     ORDER BY c.created_at DESC`,
+  );
+
+  if (missingCalls.length === 0) return 0;
+
+  // Build fast lookup maps by normalized last-10 phone for zero-fake CRM identity matching
+  const zohoByPhone = new Map();
+  try {
+    for (const z of all('SELECT account_name, phone FROM zoho_accounts WHERE phone IS NOT NULL')) {
+      const k = normalizePhoneLast10(z.phone);
+      if (k && z.account_name && !isPlaceholderLabel(z.account_name) && !zohoByPhone.has(k)) {
+        zohoByPhone.set(k, String(z.account_name).trim());
+      }
+    }
+  } catch {}
+
+  const leadByPhone = new Map();
+  for (const l of all('SELECT id, company, client_name, client_phone FROM leads WHERE client_phone IS NOT NULL')) {
+    const k = normalizePhoneLast10(l.client_phone);
+    if (k && !leadByPhone.has(k)) leadByPhone.set(k, l);
+  }
+
+  const intelByPhone = new Map();
+  for (const row of all('SELECT company_name, contact_name, contact_phone FROM client_intel WHERE contact_phone IS NOT NULL ORDER BY updated_at DESC')) {
+    const k = normalizePhoneLast10(row.contact_phone);
+    if (k && !intelByPhone.has(k)) intelByPhone.set(k, row);
+  }
+
+  let createdCount = 0;
+  for (const call of missingCalls) {
+    const rawPhone = String(call.client_phone || '').trim();
+    const norm = rawPhone ? normalizePhoneLast10(rawPhone) : null;
+    const lead = norm ? leadByPhone.get(norm) : null;
+    const prevIntel = norm ? intelByPhone.get(norm) : null;
+    const zohoName = norm ? zohoByPhone.get(norm) : null;
+
+    const verifiedCompany =
+      zohoName ||
+      (lead?.company && !isPlaceholderLabel(lead.company) ? String(lead.company).trim() : null) ||
+      (prevIntel?.company_name && !isPlaceholderLabel(prevIntel.company_name) ? String(prevIntel.company_name).trim() : null) ||
+      (!isPlaceholderLabel(call.client_name) ? String(call.client_name).trim() : null);
+
+    const verifiedContact =
+      (lead?.client_name && !isPlaceholderLabel(lead.client_name) && lead.client_name !== verifiedCompany ? String(lead.client_name).trim() : null) ||
+      (prevIntel?.contact_name && !isPlaceholderLabel(prevIntel.contact_name) && prevIntel.contact_name !== verifiedCompany ? String(prevIntel.contact_name).trim() : null);
+
+    const lastInteraction = call.created_at
+      ? `Call on ${new Date(call.created_at).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}`
+      : null;
+
+    upsertClientIntel(
+      {
+        target_type: 'call',
+        target_id: call.id,
+        lead_id: call.lead_id || lead?.id || null,
+        call_id: call.id,
+        company_name: verifiedCompany,
+        contact_name: verifiedContact,
+        contact_phone: rawPhone || (norm ? `+91${norm}` : null),
+        lead_source: 'Calling',
+        last_interaction: lastInteraction,
+        raw_transcript: '',
+        extraction_source: 'unverified',
+        is_verified: 0,
+      },
+      { skipPersist: true },
+    );
+    createdCount += 1;
+  }
+
+  if (createdCount > 0 && !skipPersist) {
+    persistDb();
+  }
+  return createdCount;
 }
 
 export function syncClientIntelToZoho(id) {
@@ -3157,3 +3407,258 @@ export function updateCallExtractionField({ callId = '', fieldName = '', value =
     source: 'human_verified',
   });
 }
+
+/**
+ * Returns true if this call already has AI-extracted client intel saved in DB.
+ * Used to skip re-analysis on "Sync Real Calls".
+ */
+export function hasAnalyzedClientIntel(callId = '') {
+  if (!callId) return false;
+  const row = get(
+    `SELECT id, extraction_source FROM client_intel
+     WHERE call_id = ? AND extraction_source IN ('gemini_ai', 'ai_verified', 'ai_mca_hybrid')
+     LIMIT 1`,
+    [String(callId).trim()],
+  );
+  return Boolean(row);
+}
+
+// ─── Client Timeline, Followups & Change Log ──────────────────────────────────
+
+export function upsertFollowup(
+  {
+    id = null,
+    clientId,
+    sourceCallId = null,
+    action,
+    dueAt = null,
+    dateConfidence = 'unclear',
+    originalQuote = null,
+    status = 'pending',
+    assignedTo = null,
+    createdBy = 'ai',
+    notes = null,
+  } = {},
+  { skipPersist = false } = {},
+) {
+  if (!clientId || !action) return null;
+  const now = new Date().toISOString();
+
+  // If sourceCallId exists and no explicit id given, check if one already exists for this call & action
+  let existing = null;
+  if (id) {
+    existing = get('SELECT id FROM followups WHERE id = ? LIMIT 1', [id]);
+  } else if (sourceCallId) {
+    existing = get('SELECT id FROM followups WHERE source_call_id = ? AND action = ? LIMIT 1', [sourceCallId, action]);
+  }
+
+  const followupId = id || existing?.id || `fol-${randomUUID().slice(0, 8)}`;
+
+  if (existing) {
+    run(
+      `UPDATE followups
+       SET action = ?, due_at = ?, date_confidence = ?, original_quote = COALESCE(?, original_quote),
+           status = ?, assigned_to = COALESCE(?, assigned_to), notes = COALESCE(?, notes), updated_at = ?
+       WHERE id = ?`,
+      [action, dueAt, dateConfidence, originalQuote, status, assignedTo, notes, now, followupId],
+    );
+  } else {
+    run(
+      `INSERT INTO followups
+       (id, client_id, source_call_id, action, due_at, date_confidence, original_quote, status, assigned_to, created_by, notes, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [followupId, clientId, sourceCallId, action, dueAt, dateConfidence, originalQuote, status, assignedTo, createdBy, notes, now, now],
+    );
+  }
+
+  if (!skipPersist) persistDb();
+  return get('SELECT * FROM followups WHERE id = ? LIMIT 1', [followupId]);
+}
+
+export function updateFollowup(id, updates = {}) {
+  if (!id) return null;
+  const existing = get('SELECT * FROM followups WHERE id = ? LIMIT 1', [id]);
+  if (!existing) return null;
+
+  const now = new Date().toISOString();
+  const nextAction = updates.action !== undefined ? updates.action : existing.action;
+  const nextDueAt = updates.due_at !== undefined ? updates.due_at : existing.due_at;
+  const nextStatus = updates.status !== undefined ? updates.status : existing.status;
+  const nextNotes = updates.notes !== undefined ? updates.notes : existing.notes;
+  const nextAssigned = updates.assigned_to !== undefined ? updates.assigned_to : existing.assigned_to;
+  const nextConfidence = updates.date_confidence !== undefined ? updates.date_confidence : existing.date_confidence;
+
+  run(
+    `UPDATE followups
+     SET action = ?, due_at = ?, status = ?, notes = ?, assigned_to = ?, date_confidence = ?, updated_at = ?
+     WHERE id = ?`,
+    [nextAction, nextDueAt, nextStatus, nextNotes, nextAssigned, nextConfidence, now, id],
+  );
+
+  persistDb();
+  return get('SELECT * FROM followups WHERE id = ? LIMIT 1', [id]);
+}
+
+export function listFollowups({ clientId = null, status = null, assignedTo = null, limit = 5000 } = {}) {
+  let query = `
+    SELECT f.*,
+           ci.company_name, ci.contact_name, ci.contact_phone,
+           c.executive_name as call_executive_name, c.created_at as call_time
+    FROM followups f
+    LEFT JOIN client_intel ci ON ci.id = f.client_id OR ci.target_id = f.client_id
+    LEFT JOIN calls c ON c.id = f.source_call_id
+    WHERE 1=1
+  `;
+  const params = [];
+
+  if (clientId) {
+    query += ` AND (f.client_id = ? OR ci.id = ? OR ci.target_id = ?)`;
+    params.push(clientId, clientId, clientId);
+  }
+  if (status) {
+    query += ` AND f.status = ?`;
+    params.push(status);
+  }
+  if (assignedTo) {
+    query += ` AND (f.assigned_to LIKE ? OR c.executive_name LIKE ?)`;
+    params.push(`%${assignedTo}%`, `%${assignedTo}%`);
+  }
+
+  query += ` ORDER BY CASE WHEN f.due_at IS NULL THEN 1 ELSE 0 END, f.due_at ASC, COALESCE(c.created_at, f.created_at) DESC LIMIT ?`;
+  params.push(limit);
+
+  return all(query, params);
+}
+
+export function logFieldChange({
+  clientId,
+  fieldName,
+  oldValue = null,
+  newValue = null,
+  sourceCallId = null,
+  changedBy = 'ai',
+} = {}) {
+  if (!clientId || !fieldName) return null;
+  const oldClean = String(oldValue ?? '').trim();
+  const newClean = String(newValue ?? '').trim();
+  if (!newClean || oldClean === newClean) return null;
+
+  const id = `fc-${randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+
+  run(
+    `INSERT INTO field_change_log
+     (id, client_id, field_name, old_value, new_value, source_call_id, changed_at, changed_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [id, clientId, fieldName, oldClean || null, newClean, sourceCallId, now, changedBy],
+  );
+
+  persistDb();
+  return { id, clientId, fieldName, oldValue: oldClean, newValue: newClean, changedAt: now };
+}
+
+export function getFieldChangeLogs(clientId) {
+  if (!clientId) return [];
+  return all(
+    `SELECT fcl.*, c.created_at as call_time, c.executive_name
+     FROM field_change_log fcl
+     LEFT JOIN calls c ON c.id = fcl.source_call_id
+     WHERE fcl.client_id = ?
+     ORDER BY fcl.changed_at DESC`,
+    [clientId],
+  );
+}
+
+export function addClientNote({ clientId, note, author = 'BD Executive' } = {}) {
+  if (!clientId || !note) return null;
+  const id = `cn-${randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+
+  run(
+    `INSERT INTO client_notes (id, client_id, note, author, created_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    [id, clientId, String(note).trim(), author, now],
+  );
+
+  persistDb();
+  return { id, clientId, note: String(note).trim(), author, created_at: now };
+}
+
+export function getClientNotes(clientId) {
+  if (!clientId) return [];
+  return all(
+    `SELECT * FROM client_notes WHERE client_id = ? ORDER BY created_at DESC`,
+    [clientId],
+  );
+}
+
+/**
+ * Returns complete date-wise call history for a client.
+ * Matches calls by client_intel id, target_id, lead_id, or normalized last-10 phone number.
+ */
+export function getClientTimelineData(clientId, { sortOrder = 'DESC' } = {}) {
+  if (!clientId) return { calls: [], fieldChanges: [], followups: [], notes: [] };
+
+  const intel = get(
+    `SELECT * FROM client_intel WHERE id = ? OR target_id = ? OR call_id = ? LIMIT 1`,
+    [clientId, clientId, clientId],
+  );
+
+  const phone = intel?.contact_phone;
+  const normPhone = phone ? normalizePhoneLast10(phone) : null;
+  const leadId = intel?.lead_id;
+  const directCallId = intel?.call_id || intel?.target_id;
+
+  // Find all calls matching any of these criteria
+  const matchedCalls = all(
+    `SELECT c.*,
+            (SELECT COUNT(*) FROM call_extractions ce WHERE ce.call_id = c.id) as extraction_count
+     FROM calls c
+     WHERE c.id = ?
+        OR (? IS NOT NULL AND c.lead_id = ?)
+        OR (? IS NOT NULL AND c.client_phone LIKE ?)
+     ORDER BY c.created_at ${sortOrder === 'ASC' ? 'ASC' : 'DESC'}`,
+    [directCallId || '', leadId || null, leadId || '', normPhone || null, `%${normPhone || 'NOMATCH'}`],
+  );
+
+  // Deduplicate calls by id
+  const seenCallIds = new Set();
+  const dedupedCalls = [];
+  for (const c of matchedCalls) {
+    if (seenCallIds.has(c.id)) continue;
+    seenCallIds.add(c.id);
+
+    const transcript = String(c.transcript || '').trim();
+    const isPending = !transcript || transcript.length < 40 || /transcript pending/i.test(transcript);
+
+    // Fetch key extractions for this call
+    const extractions = all('SELECT field_name, value, evidence, confidence FROM call_extractions WHERE call_id = ?', [c.id]);
+    const extMap = {};
+    for (const e of extractions) {
+      extMap[e.field_name] = e.value;
+    }
+
+    // Fetch followups for this call
+    const callFollowups = all('SELECT * FROM followups WHERE source_call_id = ?', [c.id]);
+
+    dedupedCalls.push({
+      ...c,
+      transcript_status: isPending ? 'missing' : 'available',
+      extractions: extMap,
+      followups: callFollowups,
+    });
+  }
+
+  const fieldChanges = getFieldChangeLogs(intel?.id || clientId);
+  const followups = listFollowups({ clientId: intel?.id || clientId });
+  const notes = getClientNotes(intel?.id || clientId);
+
+  return {
+    intel,
+    calls: dedupedCalls,
+    fieldChanges,
+    followups,
+    notes,
+  };
+}
+
