@@ -8,6 +8,7 @@ import { id as migration007Id, up as migration007Up } from './007_client_intel.j
 import { id as migration008Id, up as migration008Up } from './008_company_dossier.js';
 import { id as migration009Id, up as migration009Up } from './009_call_extractions.js';
 import { id as migration010Id, up as migration010Up } from './010_client_timeline_followups.js';
+import { id as migration011Id, up as migration011Up } from './011_web_enrichment.js';
 
 const migrations = [
   { id: migration001Id, up: migration001Up },
@@ -20,6 +21,7 @@ const migrations = [
   { id: migration008Id, up: migration008Up },
   { id: migration009Id, up: migration009Up },
   { id: migration010Id, up: migration010Up },
+  { id: migration011Id, up: migration011Up },
 ];
 
 function all(db, query, params = []) {

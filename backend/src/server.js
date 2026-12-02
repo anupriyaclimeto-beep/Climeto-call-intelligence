@@ -161,17 +161,20 @@ await supabaseBridge.start();
 app.listen(port, () => {
   console.log(`Workspace API running on http://localhost:${port}`);
 
-  // Auto-backfill real client intel & followups sequentially
-  (async () => {
+  // Auto-backfill real client intel & followups non-blockingly after server is ready
+  setTimeout(async () => {
+    const yieldLoop = () => new Promise((resolve) => setImmediate(resolve));
     try {
       const MOCK_ID_RE = /^call-(0[0-9]|10)$/;
 
-      // 1. Pull full real call history from Supabase if local DB doesn't have it yet
+      // 1. Pull real call history from Supabase if local DB doesn't have it yet
       const currentCount = listCalls().length;
-      if (supabaseBridge?.enabled && currentCount < 2500) {
-        const bf = await supabaseBridge.backfillOlderCalls(5000);
+      if (supabaseBridge?.enabled && currentCount < 500) {
+        const bf = await supabaseBridge.backfillOlderCalls(500);
         console.log(`[SupabaseFullSync] Fetched ${bf.fetched} completed calls, synced ${bf.synced}.`);
       }
+
+      await yieldLoop();
 
       // 2. Ensure every real call has a baseline chronological client_intel row (zero fake data)
       const createdBaseline = ensureRealCallsHaveClientIntel();
@@ -179,13 +182,17 @@ app.listen(port, () => {
         console.log(`[ClientIntel] Added ${createdBaseline} baseline chronological call profile(s).`);
       }
 
+      await yieldLoop();
+
       const allCalls = listCalls();
       const callById = new Map(allCalls.map((c) => [c.id, c]));
 
       // 3. Clean boilerplate & re-sync AI follow-up dates deterministically
       let reparsedCount = 0;
       let removedBoilerplate = 0;
+      let loopIdx = 0;
       for (const fol of listFollowups({ limit: 5000 })) {
+        if (++loopIdx % 50 === 0) await yieldLoop();
         if (fol.created_by !== 'ai') continue;
         if (!isValidFollowupAction(fol.action)) {
           run('DELETE FROM followups WHERE id = ?', [fol.id]);
@@ -207,10 +214,14 @@ app.listen(port, () => {
           '';
         const parsed = parseFollowupDate(phrase, srcCall?.created_at || fol.call_time || fol.created_at);
         if (parsed.dueAt !== fol.due_at || parsed.dateConfidence !== fol.date_confidence) {
-          updateFollowup(fol.id, {
-            due_at: parsed.dueAt,
-            date_confidence: parsed.dateConfidence,
-          });
+          updateFollowup(
+            fol.id,
+            {
+              due_at: parsed.dueAt,
+              date_confidence: parsed.dateConfidence,
+            },
+            { skipPersist: true },
+          );
           reparsedCount++;
         }
       }
@@ -218,7 +229,9 @@ app.listen(port, () => {
       // 4. Backfill valid followups from real call action_items / next_action where missing
       let createdFollowups = 0;
       const existingFollowupCalls = new Set(listFollowups({ limit: 5000 }).map((f) => f.source_call_id).filter(Boolean));
+      loopIdx = 0;
       for (const c of allCalls) {
+        if (++loopIdx % 50 === 0) await yieldLoop();
         if (MOCK_ID_RE.test(c.id)) continue;
         if (existingFollowupCalls.has(c.id)) continue;
         const promise = String(c.promise || '').trim();
@@ -283,7 +296,7 @@ app.listen(port, () => {
     } catch (err) {
       console.warn('[ClientIntel] Initial call intel sync notice:', err.message);
     }
-  })();
+  }, 3000);
 
   // Auto-resume any authenticated WhatsApp Multi-Device sessions
   autoResumeWhatsAppSessions({ sendEvent }).catch((err) => {

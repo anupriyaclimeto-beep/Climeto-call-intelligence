@@ -48,7 +48,17 @@ import {
   addClientNote,
   getClientNotes,
   upsertFollowup,
+  saveWebEnrichmentForClientIntel,
+  getWebEnrichmentStats,
+  listUnenrichedNamedCompanies,
+  applyWebEnrichmentByCompanyName,
 } from './db.js';
+import {
+  enrichCompanyFromWeb,
+  startBulkWebEnrichment,
+  stopBulkWebEnrichment,
+  getBulkWebEnrichmentStatus,
+} from './services/serperEnricher.js';
 import { receiveManyreachWebhook } from './services/manyreachWebhook.js';
 import { syncManyreachEvents } from './jobs/manyreachSyncSkeleton.js';
 import { getZohoSettings } from './services/zohoBridge.js';
@@ -655,8 +665,8 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
 
   function formatIntelItem(item) {
     if (!item) return item;
-    let verifiedPhone = item.contact_phone;
-    if (item.lead_id) {
+    let verifiedPhone = item.lead_client_phone || item.contact_phone;
+    if (!item.lead_client_phone && item.lead_id && !('lead_client_phone' in item)) {
       const leadDetail = getLeadById(item.lead_id);
       const lead = leadDetail?.lead || leadDetail;
       if (lead?.client_phone) {
@@ -665,12 +675,23 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
     }
     const isMockPhone = (p) => !p || p === 'Not Disclosed' || p === 'Not stated' || String(p).includes('Prospect') || /^(9928091979|8826893333|9856037000|7206973233|9215512065|9990857590)$/.test(String(p).replace(/\D/g, ''));
     const cleanContactPhone = isMockPhone(item.contact_phone) ? verifiedPhone : item.contact_phone;
+    let parsedEpr = item.epr_profile || null;
+    if (!parsedEpr && item.epr_profile_json) {
+      try {
+        parsedEpr = JSON.parse(item.epr_profile_json);
+      } catch {
+        parsedEpr = null;
+      }
+    }
     return {
       ...item,
+      website: item.website || item.company_website || null,
+      company_email: item.company_email || item.contact_email || null,
       executive_name: item.executive_name || item.call_executive_name || null,
       call_time: item.call_time || item.created_at || null,
       contact_phone: cleanContactPhone || null,
       company_phone: verifiedPhone || cleanContactPhone || null,
+      epr_profile: parsedEpr,
     };
   }
 
@@ -697,6 +718,102 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
       const force = req.query.force === 'true';
       const intel = await extractClientIntelForCall(req.params.callId, { force });
       return res.status(201).json({ success: true, data: intel });
+    } catch (err) {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  app.get('/api/training/intel/enrich-web/bulk/status', (_req, res) => {
+    return res.json({
+      success: true,
+      data: getBulkWebEnrichmentStatus(getWebEnrichmentStats()),
+    });
+  });
+
+  app.post('/api/training/intel/enrich-web/bulk/start', (req, res) => {
+    try {
+      const limit = Number(req.body?.limit || 50);
+      const status = startBulkWebEnrichment({
+        limit,
+        delayMs: 2200,
+        getTargetsFn: (n) => listUnenrichedNamedCompanies(n),
+        applyResultFn: (name, enriched) => applyWebEnrichmentByCompanyName(name, enriched),
+      });
+      return res.status(202).json({
+        success: true,
+        data: {
+          ...status,
+          stats: getWebEnrichmentStats(),
+        },
+      });
+    } catch (err) {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/training/intel/enrich-web/bulk/stop', (_req, res) => {
+    const status = stopBulkWebEnrichment();
+    return res.json({
+      success: true,
+      data: {
+        ...status,
+        stats: getWebEnrichmentStats(),
+      },
+    });
+  });
+
+  app.post('/api/training/intel/:id/enrich-web', async (req, res) => {
+    try {
+      const existing = getClientIntelById(req.params.id);
+      if (!existing) {
+        return res.status(404).json({ success: false, message: 'Client intel record not found' });
+      }
+      const force = req.query.force === 'true' || Boolean(req.body?.force);
+      const cacheWindowMs = 30 * 24 * 60 * 60 * 1000;
+      if (
+        !force &&
+        existing.web_enriched_at &&
+        existing.epr_profile_json &&
+        Date.now() - new Date(existing.web_enriched_at).getTime() < cacheWindowMs
+      ) {
+        return res.json({ success: true, cached: true, data: formatIntelItem(existing) });
+      }
+
+      const enriched = await enrichCompanyFromWeb({
+        companyName: existing.company_name || '',
+        phone: existing.contact_phone || '',
+      });
+      const updated = saveWebEnrichmentForClientIntel(existing.id, enriched);
+      return res.json({ success: true, cached: false, data: formatIntelItem(updated) });
+    } catch (err) {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/training/intel/lookup-web', async (req, res) => {
+    try {
+      const query = String(req.body?.query || req.body?.companyName || '').trim();
+      const phone = String(req.body?.phone || '').trim();
+      if (!query && !phone) {
+        return res.status(400).json({ success: false, message: 'Company name or phone number is required' });
+      }
+      const enriched = await enrichCompanyFromWeb({ companyName: query, phone });
+      const dossier = {
+        id: `web-${Date.now()}`,
+        company_name: enriched.company_name || query || phone,
+        website: enriched.website,
+        contact_email: enriched.company_email,
+        company_phone: enriched.company_phone || phone || null,
+        contact_phone: enriched.company_phone || phone || null,
+        location: enriched.location,
+        industry: enriched.industry,
+        lead_source: 'Web Enrichment (Serper + Website)',
+        epr_profile: enriched.epr_profile,
+        web_enriched_at: enriched.enriched_at,
+        website_pages_read: enriched.website_pages_read,
+        created_at: enriched.enriched_at,
+      };
+      return res.json({ success: true, data: dossier });
     } catch (err) {
       return res.status(400).json({ success: false, message: err.message });
     }

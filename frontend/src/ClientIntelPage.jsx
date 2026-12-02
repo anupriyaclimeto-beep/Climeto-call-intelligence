@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import ClientIntelCard from './ClientIntelCard.jsx';
+import { PaginationBar, usePagination } from './PaginationBar.jsx';
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:4200';
 
@@ -44,6 +45,11 @@ export default function ClientIntelPage() {
   const [recentSearches, setRecentSearches] = useState([]);
   const [syncingZohoId, setSyncingZohoId] = useState(null);
   const [syncingCalls, setSyncingCalls] = useState(false);
+  const [enrichingWebId, setEnrichingWebId] = useState(null);
+  const [searchingWeb, setSearchingWeb] = useState(false);
+  const [bulkStatus, setBulkStatus] = useState(null);
+  const [bulkBatchSize, setBulkBatchSize] = useState(50);
+  const [startingBulk, setStartingBulk] = useState(false);
 
   const loadFollowups = useCallback(async () => {
     setLoadingFollowups(true);
@@ -74,6 +80,109 @@ export default function ClientIntelPage() {
       // ignore
     }
   }, []);
+
+  const loadBulkStatus = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/training/intel/enrich-web/bulk/status`);
+      const json = await res.json();
+      if (json.success && json.data) {
+        setBulkStatus(json.data);
+        return json.data;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }, []);
+
+  async function handleStartBulkEnrich() {
+    try {
+      setStartingBulk(true);
+      setBanner('');
+      const res = await fetch(`${API_BASE}/api/training/intel/enrich-web/bulk/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limit: bulkBatchSize }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.message || 'Failed to start bulk enrichment');
+      }
+      setBulkStatus(json.data);
+      if (json.data?.targetCount === 0) {
+        setBanner('All named companies are already enriched with Web & EPR data!');
+      }
+    } catch (err) {
+      setBanner(`Bulk enrichment error: ${err.message}`);
+    } finally {
+      setStartingBulk(false);
+    }
+  }
+
+  async function handleStopBulkEnrich() {
+    try {
+      const res = await fetch(`${API_BASE}/api/training/intel/enrich-web/bulk/stop`, { method: 'POST' });
+      const json = await res.json();
+      if (json.success && json.data) {
+        setBulkStatus(json.data);
+        setBanner('Stopping bulk enrichment after current company...');
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleEnrichWeb(intelId) {
+    try {
+      setEnrichingWebId(intelId);
+      setBanner('');
+      const res = await fetch(`${API_BASE}/api/training/intel/${encodeURIComponent(intelId)}/enrich-web`, {
+        method: 'POST',
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.message || 'Web enrichment failed');
+      }
+      if (json.data) {
+        setIntelList((prev) => prev.map((item) => (item.id === intelId ? { ...item, ...json.data } : item)));
+        const cat = json.data.epr_profile?.plastic_category || json.data.epr_profile?.waste_stream || 'Updated';
+        setBanner(
+          json.cached
+            ? `Loaded cached Web & EPR profile for ${json.data.company_name || 'company'} (${cat}).`
+            : `Enriched ${json.data.company_name || 'company'} from Web + Website (${cat}).`,
+        );
+      }
+    } catch (err) {
+      setBanner(`Web enrichment error: ${err.message}`);
+    } finally {
+      setEnrichingWebId(null);
+    }
+  }
+
+  async function handleQuickWebLookup() {
+    const q = lookupQuery.trim();
+    if (!q) return;
+    try {
+      setSearchingWeb(true);
+      setLookupError('');
+      setLookupResult(null);
+      setShowCandidatePicker(false);
+      const res = await fetch(`${API_BASE}/api/training/intel/lookup-web`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: q }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.message || 'Web lookup failed');
+      }
+      setLookupResult(json.data);
+    } catch (err) {
+      setLookupError(err.message || 'Web lookup failed');
+    } finally {
+      setSearchingWeb(false);
+    }
+  }
 
   const handleSyncCalls = async () => {
     setSyncingCalls(true);
@@ -114,6 +223,24 @@ export default function ClientIntelPage() {
     }
   }, []);
 
+  useEffect(() => {
+    loadBulkStatus();
+  }, [loadBulkStatus]);
+
+  useEffect(() => {
+    if (!bulkStatus?.running) return undefined;
+    const timer = setInterval(async () => {
+      const latest = await loadBulkStatus();
+      if (latest && !latest.running) {
+        setBanner(
+          `Bulk Web & EPR enrichment complete! Enriched ${latest.succeeded || 0} unique companies (${latest.rowsUpdated || 0} client cards updated).`,
+        );
+        loadIntel({ silent: true });
+      }
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [bulkStatus?.running, loadBulkStatus, loadIntel]);
+
   const loadRecentSearches = useCallback(async () => {
     try {
       const res = await fetch(`${API_BASE}/api/training/intel/recent-searches`);
@@ -133,6 +260,7 @@ export default function ClientIntelPage() {
     loadRecentSearches();
 
     let es = null;
+    let sseTimer = null;
     try {
       es = new EventSource(`${API_BASE}/api/events`);
       es.onmessage = (event) => {
@@ -143,15 +271,17 @@ export default function ClientIntelPage() {
             payload.type === 'client.intel_updated' ||
             payload.type === 'call.completed'
           ) {
-            loadIntel({ silent: true });
-            loadFollowups();
-            loadCalendarSummary();
+            clearTimeout(sseTimer);
+            sseTimer = setTimeout(() => {
+              loadIntel({ silent: true });
+            }, 3000);
           }
         } catch {}
       };
     } catch {}
 
     return () => {
+      clearTimeout(sseTimer);
       if (es) es.close();
     };
   }, [loadIntel, loadFollowups, loadCalendarSummary, loadRecentSearches]);
@@ -320,6 +450,9 @@ export default function ClientIntelPage() {
     return { total: intelList.length, synced };
   }, [intelList]);
 
+  const intelPager = usePagination(filteredIntel, 10);
+  const unconfirmedPager = usePagination(followupsData.grouped?.unconfirmed || [], 6);
+
   const counts = followupsData.counts || {};
 
   // Calendar days grid computation (current month)
@@ -388,12 +521,6 @@ export default function ClientIntelPage() {
             <span style={{ fontSize: '0.74rem', color: '#64748b', fontWeight: 600 }}>Total Clients Dialed</span>
             <div style={{ fontSize: '1.35rem', fontWeight: 800, color: '#0f172a', marginTop: '0.1rem' }}>{stats.total}</div>
           </div>
-          <div style={{ background: counts.overdue > 0 ? '#fef2f2' : '#f8fafc', border: `1px solid ${counts.overdue > 0 ? '#fecaca' : '#e2e8f0'}`, borderRadius: '12px', padding: '0.75rem 0.95rem' }}>
-            <span style={{ fontSize: '0.74rem', color: counts.overdue > 0 ? '#991b1b' : '#64748b', fontWeight: 600 }}>🚨 Overdue Follow-ups</span>
-            <div style={{ fontSize: '1.35rem', fontWeight: 800, color: counts.overdue > 0 ? '#dc2626' : '#0f172a', marginTop: '0.1rem' }}>
-              {counts.overdue || 0}
-            </div>
-          </div>
           <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '12px', padding: '0.75rem 0.95rem' }}>
             <span style={{ fontSize: '0.74rem', color: '#1d4ed8', fontWeight: 600 }}>⏰ Upcoming (Today + Week)</span>
             <div style={{ fontSize: '1.35rem', fontWeight: 800, color: '#1d4ed8', marginTop: '0.1rem' }}>
@@ -406,6 +533,91 @@ export default function ClientIntelPage() {
           </div>
         </div>
 
+        {/* Bulk Web & EPR Enrichment Control Bar */}
+        <div
+          style={{
+            marginTop: '1rem',
+            padding: '0.85rem 1rem',
+            borderRadius: '12px',
+            background: '#f0f9ff',
+            border: '1px solid #bae6fd',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.6rem',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+            <div>
+              <strong style={{ fontSize: '0.88rem', color: '#0c4a6e' }}>
+                🌐 Bulk Web &amp; EPR Enrichment (Smart Deduplicated)
+              </strong>
+              <div style={{ fontSize: '0.78rem', color: '#0369a1', marginTop: '0.12rem' }}>
+                {bulkStatus?.stats
+                  ? `${bulkStatus.stats.enriched_unique_named} of ${bulkStatus.stats.total_unique_named} unique named companies enriched · ${bulkStatus.stats.remaining_unique_named} remaining`
+                  : 'Enriches unique named companies once and applies to all matching client cards.'}
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+              <select
+                value={bulkBatchSize}
+                disabled={Boolean(bulkStatus?.running)}
+                onChange={(e) => setBulkBatchSize(Number(e.target.value))}
+                style={{ padding: '0.35rem 0.6rem', borderRadius: '8px', border: '1px solid #7dd3fc', fontSize: '0.8rem', background: '#ffffff', color: '#0c4a6e', fontWeight: 600 }}
+              >
+                <option value={25}>Batch: 25 companies</option>
+                <option value={50}>Batch: 50 companies</option>
+                <option value={100}>Batch: 100 companies</option>
+                <option value={500}>All Remaining ({bulkStatus?.stats?.remaining_unique_named ?? 500})</option>
+              </select>
+
+              {bulkStatus?.running ? (
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={handleStopBulkEnrich}
+                  style={{ padding: '0.38rem 0.85rem', fontSize: '0.8rem', color: '#b91c1c', borderColor: '#fecaca', background: '#fef2f2', fontWeight: 700 }}
+                >
+                  ⏹ Stop
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="primary-button"
+                  disabled={startingBulk || bulkStatus?.stats?.remaining_unique_named === 0}
+                  onClick={handleStartBulkEnrich}
+                  style={{ padding: '0.38rem 0.9rem', fontSize: '0.8rem' }}
+                >
+                  {startingBulk ? 'Starting...' : '⚡ Bulk Enrich Web & EPR'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {bulkStatus?.running ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.76rem', color: '#0c4a6e', fontWeight: 600 }}>
+                <span>
+                  ⏳ Enriching: <strong>{bulkStatus.currentCompany || 'Starting...'}</strong>
+                </span>
+                <span>
+                  {bulkStatus.processed} / {bulkStatus.targetCount} ({bulkStatus.targetCount ? Math.round((bulkStatus.processed / bulkStatus.targetCount) * 100) : 0}%) · {bulkStatus.rowsUpdated} cards updated
+                </span>
+              </div>
+              <div style={{ height: '7px', background: '#e0f2fe', borderRadius: '999px', overflow: 'hidden' }}>
+                <div
+                  style={{
+                    width: `${bulkStatus.targetCount ? Math.min(Math.round((bulkStatus.processed / bulkStatus.targetCount) * 100), 100) : 0}%`,
+                    height: '100%',
+                    background: '#0284c7',
+                    transition: 'width 0.3s ease',
+                  }}
+                />
+              </div>
+            </div>
+          ) : null}
+        </div>
+
         {banner ? (
           <div style={{ marginTop: '1rem', padding: '0.7rem 1rem', borderRadius: '10px', background: '#ecfdf5', color: '#065f46', border: '1px solid #a7f3d0', fontSize: '0.88rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span>{banner}</span>
@@ -413,259 +625,6 @@ export default function ClientIntelPage() {
           </div>
         ) : null}
         {error ? <div className="status-card error" style={{ marginTop: '0.85rem' }}>{error}</div> : null}
-      </section>
-
-      {/* TOP SECTION: UPCOMING FOLLOW-UPS & CALENDAR TIMELINE */}
-      <section style={{ ...panelStyle, display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', borderBottom: '1px solid #f1f5f9', paddingBottom: '0.75rem' }}>
-          <div>
-            <h4 style={{ margin: 0, fontSize: '1.15rem', color: '#0f172a', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-              <span>⏰</span> Upcoming Follow-ups & Dial Timeline
-            </h4>
-            <span style={{ fontSize: '0.82rem', color: '#64748b' }}>
-              Real action items and callback commitments extracted deterministically from call transcripts.
-            </span>
-          </div>
-
-          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
-            {/* View Toggle */}
-            <div style={{ display: 'flex', background: '#f1f5f9', padding: '0.2rem', borderRadius: '8px' }}>
-              <button
-                type="button"
-                onClick={() => setTopView('followups')}
-                style={{
-                  padding: '0.3rem 0.75rem',
-                  borderRadius: '6px',
-                  border: 'none',
-                  fontSize: '0.78rem',
-                  fontWeight: 700,
-                  background: topView === 'followups' ? '#ffffff' : 'transparent',
-                  color: topView === 'followups' ? '#0f172a' : '#64748b',
-                  cursor: 'pointer',
-                  boxShadow: topView === 'followups' ? '0 1px 3px rgba(0,0,0,0.08)' : 'none',
-                }}
-              >
-                📋 Task List ({followupsData.all?.length || 0})
-              </button>
-              <button
-                type="button"
-                onClick={() => setTopView('calendar')}
-                style={{
-                  padding: '0.3rem 0.75rem',
-                  borderRadius: '6px',
-                  border: 'none',
-                  fontSize: '0.78rem',
-                  fontWeight: 700,
-                  background: topView === 'calendar' ? '#ffffff' : 'transparent',
-                  color: topView === 'calendar' ? '#0f172a' : '#64748b',
-                  cursor: 'pointer',
-                  boxShadow: topView === 'calendar' ? '0 1px 3px rgba(0,0,0,0.08)' : 'none',
-                }}
-              >
-                📅 Calendar Grid
-              </button>
-            </div>
-
-            {/* BD Executive Filter */}
-            {executiveOptions.length > 0 ? (
-              <select
-                value={followupFilterExec}
-                onChange={(e) => setFollowupFilterExec(e.target.value)}
-                style={{ padding: '0.35rem 0.65rem', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.8rem', color: '#334155' }}
-              >
-                <option value="">All BD Executives</option>
-                {executiveOptions.map((ex) => (
-                  <option key={ex} value={ex}>{ex}</option>
-                ))}
-              </select>
-            ) : null}
-
-            {/* CSV Export Button */}
-            <a
-              href={`${API_BASE}/api/training/intel/export-csv?type=followups`}
-              download="client_intel_followups.csv"
-              style={{
-                textDecoration: 'none',
-                fontSize: '0.78rem',
-                padding: '0.35rem 0.75rem',
-                borderRadius: '8px',
-                border: '1px solid #cbd5e1',
-                background: '#f8fafc',
-                color: '#334155',
-                fontWeight: 600,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '0.3rem',
-              }}
-            >
-              📥 Export CSV
-            </a>
-          </div>
-        </div>
-
-        {/* View 1: Follow-ups Grouped List */}
-        {topView === 'followups' ? (
-          loadingFollowups ? (
-            <div style={{ padding: '2rem', textAlign: 'center', color: '#64748b' }}>Loading scheduled follow-ups...</div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-              {/* Group A: Overdue (Highlighted red) */}
-              {followupsData.grouped?.overdue?.length > 0 ? (
-                <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '12px', padding: '1rem' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', marginBottom: '0.75rem' }}>
-                    <span style={{ fontSize: '1.1rem' }}>🚨</span>
-                    <strong style={{ fontSize: '0.92rem', color: '#991b1b' }}>
-                      Overdue Follow-ups ({followupsData.grouped.overdue.length})
-                    </strong>
-                    <span style={{ fontSize: '0.72rem', color: '#b91c1c', marginLeft: 'auto' }}>
-                      Immediate action required
-                    </span>
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: '0.65rem' }}>
-                    {followupsData.grouped.overdue.map((f) => renderFollowupCard(f, true))}
-                  </div>
-                </div>
-              ) : null}
-
-              {/* Group B: Today */}
-              {followupsData.grouped?.today?.length > 0 ? (
-                <div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', marginBottom: '0.65rem' }}>
-                    <span style={{ fontSize: '1rem' }}>⚡</span>
-                    <strong style={{ fontSize: '0.92rem', color: '#1e293b' }}>
-                      Today ({followupsData.grouped.today.length})
-                    </strong>
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: '0.65rem' }}>
-                    {followupsData.grouped.today.map((f) => renderFollowupCard(f, false))}
-                  </div>
-                </div>
-              ) : null}
-
-              {/* Group C: Tomorrow */}
-              {followupsData.grouped?.tomorrow?.length > 0 ? (
-                <div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', marginBottom: '0.65rem' }}>
-                    <span style={{ fontSize: '1rem' }}>☀️</span>
-                    <strong style={{ fontSize: '0.92rem', color: '#1e293b' }}>
-                      Tomorrow ({followupsData.grouped.tomorrow.length})
-                    </strong>
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: '0.65rem' }}>
-                    {followupsData.grouped.tomorrow.map((f) => renderFollowupCard(f, false))}
-                  </div>
-                </div>
-              ) : null}
-
-              {/* Group D: This Week */}
-              {followupsData.grouped?.this_week?.length > 0 ? (
-                <div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', marginBottom: '0.65rem' }}>
-                    <span style={{ fontSize: '1rem' }}>📆</span>
-                    <strong style={{ fontSize: '0.92rem', color: '#1e293b' }}>
-                      Later This Week ({followupsData.grouped.this_week.length})
-                    </strong>
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: '0.65rem' }}>
-                    {followupsData.grouped.this_week.map((f) => renderFollowupCard(f, false))}
-                  </div>
-                </div>
-              ) : null}
-
-              {/* Group E: Later */}
-              {followupsData.grouped?.later?.length > 0 ? (
-                <div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', marginBottom: '0.65rem' }}>
-                    <span style={{ fontSize: '1rem' }}>📌</span>
-                    <strong style={{ fontSize: '0.92rem', color: '#1e293b' }}>
-                      Scheduled Later ({followupsData.grouped.later.length})
-                    </strong>
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: '0.65rem' }}>
-                    {followupsData.grouped.later.map((f) => renderFollowupCard(f, false))}
-                  </div>
-                </div>
-              ) : null}
-
-              {/* Group F: Date Not Confirmed */}
-              {followupsData.grouped?.unconfirmed?.length > 0 ? (
-                <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '12px', padding: '1rem' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', marginBottom: '0.65rem' }}>
-                    <span style={{ fontSize: '1rem' }}>❓</span>
-                    <strong style={{ fontSize: '0.92rem', color: '#475569' }}>
-                      Follow-up Discussed (Date Unconfirmed) ({followupsData.grouped.unconfirmed.length})
-                    </strong>
-                    <span style={{ fontSize: '0.72rem', color: '#64748b', marginLeft: 'auto' }}>
-                      Action agreed in call without a specific callback date
-                    </span>
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: '0.65rem' }}>
-                    {followupsData.grouped.unconfirmed.slice(0, 12).map((f) => renderFollowupCard(f, false))}
-                  </div>
-                </div>
-              ) : null}
-
-              {(!followupsData.all || followupsData.all.length === 0) ? (
-                <div style={{ padding: '2rem', textAlign: 'center', color: '#94a3b8', fontSize: '0.85rem' }}>
-                  No upcoming follow-ups recorded yet. Dial clients to generate automatic callback promises.
-                </div>
-              ) : null}
-            </div>
-          )
-        ) : (
-          /* View 2: Calendar Grid */
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: '0.35rem', textAlign: 'center', fontSize: '0.76rem', fontWeight: 700, color: '#64748b' }}>
-              {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => (
-                <div key={d} style={{ padding: '0.35rem' }}>{d}</div>
-              ))}
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: '0.35rem' }}>
-              {calendarDays.map((cd, idx) => {
-                if (!cd) {
-                  return <div key={`empty-${idx}`} style={{ background: '#f8fafc', borderRadius: '8px', minHeight: '65px' }} />;
-                }
-                const isToday = new Date().toISOString().slice(0, 10) === cd.dateKey;
-                return (
-                  <div
-                    key={cd.dateKey}
-                    style={{
-                      background: isToday ? '#eff6ff' : '#ffffff',
-                      border: `1px solid ${isToday ? '#3b82f6' : '#e2e8f0'}`,
-                      borderRadius: '8px',
-                      padding: '0.45rem',
-                      minHeight: '65px',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      justifyContent: 'space-between',
-                    }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <strong style={{ fontSize: '0.8rem', color: isToday ? '#1d4ed8' : '#0f172a' }}>
-                        {cd.dayNumber}
-                      </strong>
-                      {isToday ? <span style={{ fontSize: '0.62rem', background: '#3b82f6', color: '#fff', padding: '0.05rem 0.3rem', borderRadius: '3px' }}>Today</span> : null}
-                    </div>
-
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem', marginTop: '0.3rem' }}>
-                      {cd.calls > 0 ? (
-                        <span style={{ fontSize: '0.68rem', background: '#ecfdf5', color: '#047857', padding: '0.1rem 0.35rem', borderRadius: '4px', fontWeight: 600 }}>
-                          📞 {cd.calls} call{cd.calls > 1 ? 's' : ''}
-                        </span>
-                      ) : null}
-                      {cd.followups > 0 ? (
-                        <span style={{ fontSize: '0.68rem', background: '#eff6ff', color: '#1d4ed8', padding: '0.1rem 0.35rem', borderRadius: '4px', fontWeight: 600 }}>
-                          ⏰ {cd.followups} task{cd.followups > 1 ? 's' : ''}
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
       </section>
 
       {/* PRE-PITCH REAL COMPANY SEARCH */}
@@ -694,10 +653,26 @@ export default function ClientIntelPage() {
           <button
             type="submit"
             className="primary-button"
-            disabled={searchingCandidates || !lookupQuery.trim()}
+            disabled={searchingCandidates || searchingWeb || !lookupQuery.trim()}
             style={{ padding: '0.6rem 1.25rem', fontSize: '0.88rem' }}
           >
             {searchingCandidates ? 'Searching MCA...' : '🔍 Search MCA Candidates'}
+          </button>
+          <button
+            type="button"
+            className="ghost-button"
+            disabled={searchingWeb || searchingCandidates || !lookupQuery.trim()}
+            onClick={handleQuickWebLookup}
+            style={{
+              padding: '0.6rem 1.15rem',
+              fontSize: '0.88rem',
+              background: '#f0f9ff',
+              borderColor: '#7dd3fc',
+              color: '#0369a1',
+              fontWeight: 700,
+            }}
+          >
+            {searchingWeb ? '⏳ Enriching Web & EPR...' : '🌐 Quick Web & EPR Lookup'}
           </button>
         </form>
 
@@ -838,7 +813,7 @@ export default function ClientIntelPage() {
               📞 Clients Dialed by BD Executives
             </h4>
             <span style={{ fontSize: '0.82rem', color: '#64748b' }}>
-              Showing <strong>{Math.min(filteredIntel.length, pageLimit)}</strong> of {filteredIntel.length} verified prospect profiles
+              Page <strong>{intelPager.page}</strong> of <strong>{intelPager.totalPages}</strong> · {filteredIntel.length} verified prospect profiles
             </span>
           </div>
 
@@ -890,27 +865,26 @@ export default function ClientIntelPage() {
 
         {!loading && filteredIntel.length ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
-            {filteredIntel.slice(0, pageLimit).map((intel) => (
+            {intelPager.pageItems.map((intel) => (
               <ClientIntelCard
                 key={intel.id}
                 intel={intel}
                 onSyncZoho={handleSyncZoho}
                 syncing={syncingZohoId === intel.id}
+                onEnrichWeb={handleEnrichWeb}
+                enrichingWeb={enrichingWebId === intel.id}
               />
             ))}
 
-            {filteredIntel.length > pageLimit ? (
-              <div style={{ textAlign: 'center', marginTop: '0.5rem' }}>
-                <button
-                  type="button"
-                  className="ghost-button"
-                  onClick={() => setPageLimit((prev) => prev + 20)}
-                  style={{ fontSize: '0.85rem', padding: '0.5rem 1.5rem' }}
-                >
-                  Load More ({filteredIntel.length - pageLimit} remaining)
-                </button>
-              </div>
-            ) : null}
+            <PaginationBar
+              page={intelPager.page}
+              pageSize={intelPager.pageSize}
+              totalItems={intelPager.totalItems}
+              totalPages={intelPager.totalPages}
+              onPageChange={intelPager.setPage}
+              onPageSizeChange={intelPager.setPageSize}
+              pageSizeOptions={[10, 20, 50]}
+            />
           </div>
         ) : !loading ? (
           <div className="status-card muted" style={{ textAlign: 'center', padding: '2.5rem 1rem' }}>

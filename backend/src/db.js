@@ -3035,9 +3035,11 @@ export function listClientIntel({ limit = 500, offset = 0, search = '', temperat
     `SELECT ci.*,
             c.created_at AS call_time,
             c.executive_name AS call_executive_name,
-            c.duration_seconds AS call_duration_seconds
+            c.duration_seconds AS call_duration_seconds,
+            l.client_phone AS lead_client_phone
      FROM client_intel ci
      LEFT JOIN calls c ON c.id = COALESCE(NULLIF(ci.call_id, ''), ci.target_id)
+     LEFT JOIN leads l ON l.id = ci.lead_id
      WHERE ${conditions.join(' AND ')}
      ORDER BY COALESCE(c.created_at, ci.created_at) DESC
      LIMIT ? OFFSET ?`,
@@ -3475,7 +3477,7 @@ export function upsertFollowup(
   return get('SELECT * FROM followups WHERE id = ? LIMIT 1', [followupId]);
 }
 
-export function updateFollowup(id, updates = {}) {
+export function updateFollowup(id, updates = {}, { skipPersist = false } = {}) {
   if (!id) return null;
   const existing = get('SELECT * FROM followups WHERE id = ? LIMIT 1', [id]);
   if (!existing) return null;
@@ -3495,7 +3497,7 @@ export function updateFollowup(id, updates = {}) {
     [nextAction, nextDueAt, nextStatus, nextNotes, nextAssigned, nextConfidence, now, id],
   );
 
-  persistDb();
+  if (!skipPersist) persistDb();
   return get('SELECT * FROM followups WHERE id = ? LIMIT 1', [id]);
 }
 
@@ -3660,5 +3662,169 @@ export function getClientTimelineData(clientId, { sortOrder = 'DESC' } = {}) {
     followups,
     notes,
   };
+}
+
+export function saveWebEnrichmentForClientIntel(id, enriched = {}) {
+  const existing = get('SELECT * FROM client_intel WHERE id = ? LIMIT 1', [id]);
+  if (!existing) return null;
+
+  const isPhoneLike = (v) => !v || /^\+?\d[\d\s-]{7,}$/.test(String(v).trim());
+  const nextCompanyName =
+    isPhoneLike(existing.company_name) && enriched.company_name
+      ? enriched.company_name
+      : existing.company_name;
+  const nextWebsite = existing.company_website || enriched.website || null;
+  const nextEmail = existing.company_email || enriched.company_email || null;
+  const nextLocation = existing.location || enriched.location || null;
+  const nextIndustry = enriched.industry || existing.industry || null;
+  const nextBusinessCat =
+    existing.business_category ||
+    enriched.google_category ||
+    enriched.epr_profile?.waste_stream ||
+    null;
+  const eprJson = enriched.epr_profile ? JSON.stringify(enriched.epr_profile) : existing.epr_profile_json || null;
+  const nowIso = enriched.enriched_at || new Date().toISOString();
+
+  run(
+    `UPDATE client_intel
+     SET company_name = ?, company_website = ?, company_email = ?, location = ?,
+         industry = ?, business_category = ?, epr_profile_json = ?, web_enriched_at = ?, updated_at = ?
+     WHERE id = ?`,
+    [
+      nextCompanyName,
+      nextWebsite,
+      nextEmail,
+      nextLocation,
+      nextIndustry,
+      nextBusinessCat,
+      eprJson,
+      nowIso,
+      nowIso,
+      id,
+    ],
+  );
+  persistDb();
+  return get('SELECT * FROM client_intel WHERE id = ? LIMIT 1', [id]);
+}
+
+const INVALID_COMPANY_NAMES = new Set([
+  '',
+  'unknown',
+  'not available',
+  'unnamed company',
+  'prospect',
+  'prospect client',
+  'client',
+  'n/a',
+  'na',
+  '-',
+]);
+
+function isValidNamedCompany(raw = '') {
+  const clean = String(raw || '').trim();
+  if (clean.length < 3) return false;
+  if (/^\+?\d[\d\s-]{6,}$/.test(clean)) return false;
+  return !INVALID_COMPANY_NAMES.has(clean.toLowerCase());
+}
+
+export function getWebEnrichmentStats() {
+  const rows = all(
+    'SELECT company_name, web_enriched_at FROM client_intel WHERE company_name IS NOT NULL',
+  );
+  const byName = new Map();
+  for (const r of rows) {
+    if (!isValidNamedCompany(r.company_name)) continue;
+    const key = String(r.company_name).trim().toLowerCase();
+    const prev = byName.get(key) || { enriched: false };
+    if (r.web_enriched_at) prev.enriched = true;
+    byName.set(key, prev);
+  }
+  let enriched = 0;
+  for (const v of byName.values()) {
+    if (v.enriched) enriched += 1;
+  }
+  const total = byName.size;
+  return {
+    total_unique_named: total,
+    enriched_unique_named: enriched,
+    remaining_unique_named: Math.max(total - enriched, 0),
+  };
+}
+
+export function listUnenrichedNamedCompanies(limit = 50) {
+  const rows = all(
+    `SELECT id, company_name, contact_phone, web_enriched_at, created_at
+     FROM client_intel
+     WHERE company_name IS NOT NULL
+     ORDER BY created_at DESC`,
+  );
+  const enrichedKeys = new Set();
+  for (const r of rows) {
+    if (r.web_enriched_at && isValidNamedCompany(r.company_name)) {
+      enrichedKeys.add(String(r.company_name).trim().toLowerCase());
+    }
+  }
+  const seen = new Set();
+  const targets = [];
+  for (const r of rows) {
+    if (!isValidNamedCompany(r.company_name)) continue;
+    const key = String(r.company_name).trim().toLowerCase();
+    if (enrichedKeys.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    targets.push({
+      id: r.id,
+      company_name: String(r.company_name).trim(),
+      phone: r.contact_phone || '',
+    });
+    if (targets.length >= limit) break;
+  }
+  return targets;
+}
+
+export function applyWebEnrichmentByCompanyName(companyName, enriched = {}) {
+  const clean = String(companyName || '').trim();
+  if (!clean) return 0;
+  const matching = all(
+    'SELECT id FROM client_intel WHERE LOWER(TRIM(company_name)) = ?',
+    [clean.toLowerCase()],
+  );
+  if (!matching.length) return 0;
+
+  const nextWebsite = enriched.website || null;
+  const nextEmail = enriched.company_email || null;
+  const nextLocation = enriched.location || null;
+  const nextIndustry = enriched.industry || null;
+  const nextBusinessCat =
+    enriched.google_category || enriched.epr_profile?.waste_stream || null;
+  const eprJson = enriched.epr_profile ? JSON.stringify(enriched.epr_profile) : null;
+  const nowIso = enriched.enriched_at || new Date().toISOString();
+
+  for (const row of matching) {
+    run(
+      `UPDATE client_intel
+       SET company_website = COALESCE(NULLIF(company_website, ''), ?),
+           company_email = COALESCE(NULLIF(company_email, ''), ?),
+           location = COALESCE(NULLIF(location, ''), ?),
+           industry = COALESCE(?, industry),
+           business_category = COALESCE(NULLIF(business_category, ''), ?),
+           epr_profile_json = COALESCE(?, epr_profile_json),
+           web_enriched_at = ?,
+           updated_at = ?
+       WHERE id = ?`,
+      [
+        nextWebsite,
+        nextEmail,
+        nextLocation,
+        nextIndustry,
+        nextBusinessCat,
+        eprJson,
+        nowIso,
+        nowIso,
+        row.id,
+      ],
+    );
+  }
+  persistDb();
+  return matching.length;
 }
 

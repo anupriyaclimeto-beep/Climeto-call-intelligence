@@ -156,7 +156,15 @@ function tempBadge(temp = '') {
   return null;
 }
 
-export default function ClientIntelCard({ intel, onSyncZoho, syncing = false, callId = null, onFieldUpdated = null }) {
+export default function ClientIntelCard({
+  intel,
+  onSyncZoho,
+  syncing = false,
+  onEnrichWeb = null,
+  enrichingWeb = false,
+  callId = null,
+  onFieldUpdated = null,
+}) {
   const [copied, setCopied] = useState(false);
   const [activeEvidence, setActiveEvidence] = useState(null);
   const [editValue, setEditValue] = useState('');
@@ -381,7 +389,29 @@ export default function ClientIntelCard({ intel, onSyncZoho, syncing = false, ca
           ) : null}
         </div>
 
-        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
+          {onEnrichWeb && intel.id ? (
+            <button
+              type="button"
+              className="ghost-button"
+              onClick={() => onEnrichWeb(intel.id)}
+              disabled={enrichingWeb}
+              style={{
+                fontSize: '0.78rem',
+                padding: '0.32rem 0.7rem',
+                color: '#0369a1',
+                borderColor: '#bae6fd',
+                background: '#f0f9ff',
+              }}
+            >
+              {enrichingWeb
+                ? '⏳ Enriching Web & EPR...'
+                : intel.epr_profile
+                  ? '🔄 Refresh Web & EPR'
+                  : '🌐 Enrich Web & EPR'}
+            </button>
+          ) : null}
+
           <button
             type="button"
             className="ghost-button"
@@ -537,6 +567,58 @@ export default function ClientIntelCard({ intel, onSyncZoho, syncing = false, ca
               {secA?.business_category ? (
                 <div style={{ gridColumn: 'span 2' }}>
                   <FieldDisplay label="Business Category" field={secA?.business_category} />
+                </div>
+              ) : null}
+
+              {intel?.epr_profile ? (
+                <div
+                  style={{
+                    gridColumn: 'span 2',
+                    marginTop: '0.35rem',
+                    padding: '0.65rem 0.75rem',
+                    borderRadius: '10px',
+                    background: '#eff6ff',
+                    border: '1px solid #bfdbfe',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.38rem',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: '0.78rem', color: '#1e3a8a' }}>
+                      ♻️ Climeto EPR Profile
+                    </strong>
+                    <span style={{ fontSize: '0.66rem', fontWeight: 700, padding: '0.1rem 0.45rem', borderRadius: '999px', background: '#dbeafe', color: '#1d4ed8' }}>
+                      AI-Estimated · {intel.epr_profile.confidence || 'medium'}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                    {intel.epr_profile.waste_stream ? (
+                      <span className="pill good" style={{ fontSize: '0.7rem', padding: '0.12rem 0.48rem' }}>
+                        {intel.epr_profile.waste_stream}
+                      </span>
+                    ) : null}
+                    {intel.epr_profile.epr_entity_type && intel.epr_profile.epr_entity_type !== 'Unknown' ? (
+                      <span className="pill neutral" style={{ fontSize: '0.7rem', padding: '0.12rem 0.48rem' }}>
+                        {intel.epr_profile.epr_entity_type}
+                      </span>
+                    ) : null}
+                    {intel.epr_profile.plastic_category && intel.epr_profile.plastic_category !== 'Not Applicable' && intel.epr_profile.plastic_category !== 'Unknown' ? (
+                      <span className="pill mid" style={{ fontSize: '0.7rem', padding: '0.12rem 0.48rem' }}>
+                        {intel.epr_profile.plastic_category}
+                      </span>
+                    ) : null}
+                  </div>
+                  {intel.epr_profile.products_detected?.length ? (
+                    <div style={{ fontSize: '0.74rem', color: '#334155' }}>
+                      <strong>Products:</strong> {intel.epr_profile.products_detected.join(', ')}
+                    </div>
+                  ) : null}
+                  {intel.epr_profile.reasoning ? (
+                    <div style={{ fontSize: '0.72rem', color: '#475569', lineHeight: 1.4 }}>
+                      {intel.epr_profile.reasoning}
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </div>
