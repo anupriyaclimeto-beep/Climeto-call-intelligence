@@ -39,11 +39,12 @@ import {
   saveBatchCallExtractions,
   getCallExtractionsByCallId,
   updateCallExtractionField,
+  get,
 } from './db.js';
 import { receiveManyreachWebhook } from './services/manyreachWebhook.js';
 import { syncManyreachEvents } from './jobs/manyreachSyncSkeleton.js';
 import { getZohoSettings } from './services/zohoBridge.js';
-import { syncZohoCrm, syncZohoAccounts, getZohoAccountsPayload } from './services/zohoSync.js';
+import { syncZohoCrm, syncZohoAccounts, syncZohoCalls, getZohoAccountsPayload } from './services/zohoSync.js';
 import {
   getZohoEmailsPayload,
   syncZohoEmails,
@@ -77,7 +78,7 @@ import {
   generatePlaybookRulesFromKnowledge,
   ingestUploadedFiles,
 } from './services/knowledgeBase.js';
-import { extractClientIntelForCall } from './services/clientIntelExtractor.js';
+import { extractClientIntelForCall, isInvalidCompanyName, isInvalidPersonName } from './services/clientIntelExtractor.js';
 import { enrichCompanyProfile, lookupVerifiedCompany } from './services/companyIntelEnricher.js';
 import { searchByName, getMasterData, getFinancials } from './services/mcaProvider.js';
 import { scrapeOfficialWebsite } from './services/websiteScraper.js';
@@ -262,6 +263,16 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
   app.all('/api/zoho/accounts/sync', async (_req, res) => {
     try {
       const result = await syncZohoAccounts();
+      return res.json({ success: true, data: result });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.all('/api/zoho/calls/sync', async (req, res) => {
+    try {
+      const maxPages = Number(req.query?.pages || 5);
+      const result = await syncZohoCalls({ maxPages });
       return res.json({ success: true, data: result });
     } catch (err) {
       return res.status(500).json({ success: false, message: err.message });
@@ -648,24 +659,102 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
   function formatIntelItem(item) {
     if (!item) return item;
     let verifiedPhone = item.contact_phone;
+    let lastInteraction = item.last_interaction;
+    let companyName = item.company_name;
+    let contactName = item.contact_name;
+    let seniority = item.seniority;
+    let decisionMaker = item.decision_maker;
+    let contactDesignation = item.contact_designation;
+    let contactDepartment = item.contact_department;
+    let clientRequirement = item.client_requirement;
+
+    if (item.target_id) {
+      const call = getCallById(item.target_id);
+      if (call) {
+        if (call.client_phone && !verifiedPhone) verifiedPhone = call.client_phone;
+        if (call.created_at) {
+          lastInteraction = `Call on ${new Date(call.created_at).toLocaleDateString('en-IN')}`;
+        }
+        if (!clientRequirement || clientRequirement === 'Not Disclosed') {
+          if (call.summary && !call.summary.includes('Call completed')) {
+            clientRequirement = call.summary;
+          }
+        }
+        // If companyName is invalid or placeholder, resolve from zoho_accounts or leads
+        if (!companyName || isInvalidCompanyName(companyName) || String(companyName).includes('Enterprise')) {
+          const phoneDigits = String(verifiedPhone || call.client_phone || '').replace(/\D/g, '').slice(-10);
+          if (phoneDigits && phoneDigits.length === 10) {
+            try {
+              const acc = get('SELECT * FROM zoho_accounts WHERE replace(replace(replace(phone, " ", ""), "-", ""), "+", "") LIKE ?', [`%${phoneDigits}%`]);
+              if (acc && acc.account_name && !isInvalidCompanyName(acc.account_name)) {
+                companyName = acc.account_name;
+              } else {
+                const lead = get('SELECT * FROM leads WHERE replace(replace(replace(client_phone, " ", ""), "-", ""), "+", "") LIKE ? LIMIT 1', [`%${phoneDigits}%`]);
+                if (lead && lead.company && !isInvalidCompanyName(lead.company)) {
+                  companyName = lead.company;
+                }
+                if (!contactName && lead && lead.client_name && !isInvalidPersonName(lead.client_name)) {
+                  contactName = lead.client_name.replace(/[.,\/]/g, '').trim();
+                }
+              }
+            } catch {}
+          }
+        }
+        if (!contactName && call.client_name && !isInvalidPersonName(call.client_name)) {
+          contactName = call.client_name.replace(/[.,\/]/g, '').trim();
+        }
+      }
+    }
     if (item.lead_id) {
       const leadDetail = getLeadById(item.lead_id);
       const lead = leadDetail?.lead || leadDetail;
       if (lead?.client_phone) {
         verifiedPhone = lead.client_phone;
       }
+      if ((!companyName || isInvalidCompanyName(companyName)) && lead?.company && !isInvalidCompanyName(lead.company)) {
+        companyName = lead.company;
+      }
     }
     const isMockPhone = (p) => !p || p === 'Not Disclosed' || p === 'Not stated' || String(p).includes('Prospect') || /^(9928091979|8826893333|9856037000|7206973233|9215512065|9990857590)$/.test(String(p).replace(/\D/g, ''));
     const cleanContactPhone = isMockPhone(item.contact_phone) ? verifiedPhone : item.contact_phone;
+
+    // STRICT ZERO-FAKE RULES:
+    // 1. If companyName is invalid, placeholder, starts with +, or contains 'Enterprise', set to NULL!
+    if (!companyName || isInvalidCompanyName(companyName) || String(companyName).includes('Enterprise') || /^\+?\d[\d\s-]{6,16}$/.test(String(companyName).trim())) {
+      companyName = null;
+    }
+
+    // 2. If contactName is missing, invalid, or placeholder, set contactName to NULL and NULL out role fields
+    if (!contactName || isInvalidPersonName(contactName)) {
+      contactName = null;
+      seniority = null;
+      decisionMaker = null;
+      contactDesignation = null;
+      contactDepartment = null;
+    } else {
+      if (seniority && /not disclosed|not stated/i.test(seniority)) seniority = null;
+      if (decisionMaker && /not disclosed|not stated/i.test(decisionMaker)) decisionMaker = null;
+      if (contactDesignation && /not disclosed|not stated/i.test(contactDesignation)) contactDesignation = null;
+      if (contactDepartment && /not disclosed|not stated/i.test(contactDepartment)) contactDepartment = null;
+    }
+
     return {
       ...item,
+      company_name: companyName,
+      contact_name: contactName,
+      seniority: seniority,
+      decision_maker: decisionMaker,
+      contact_designation: contactDesignation,
+      contact_department: contactDepartment,
+      client_requirement: clientRequirement,
+      last_interaction: lastInteraction || item.last_interaction || null,
       contact_phone: cleanContactPhone || null,
       company_phone: verifiedPhone || cleanContactPhone || null,
     };
   }
 
   app.get('/api/training/intel', (req, res) => {
-    const limit = Number(req.query.limit || 50);
+    const limit = Math.min(Number(req.query.limit || 250), 500);
     const search = String(req.query.search || '').trim();
     const temperature = String(req.query.temperature || '').trim();
     const list = listClientIntel({ limit, search, temperature }).map(formatIntelItem);
@@ -691,9 +780,18 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
 
   app.post('/api/training/intel/sync-calls', async (_req, res) => {
     try {
+      if (supabaseBridge?.backfillOlderCalls) {
+        try { await supabaseBridge.backfillOlderCalls(150); } catch {}
+      }
+      try {
+        await syncZohoCalls({ maxPages: 5 });
+      } catch (callSyncErr) {
+        console.warn('[SyncCalls] Zoho calls sync notice:', callSyncErr.message);
+      }
       const allCalls = listCalls();
       const results = [];
-      for (const call of allCalls) {
+      const callsToProfile = allCalls.slice(0, 50);
+      for (const call of callsToProfile) {
         try {
           const intel = await extractClientIntelForCall(call.id);
           try {

@@ -19,7 +19,6 @@ export default function ClientIntelPage() {
 
   // Filters
   const [search, setSearch] = useState('');
-  const [tempFilter, setTempFilter] = useState('');
 
   // Real-data Pre-pitch company lookup
   const [lookupQuery, setLookupQuery] = useState('');
@@ -56,7 +55,7 @@ export default function ClientIntelPage() {
   const loadIntel = useCallback(async ({ silent = false } = {}) => {
     try {
       if (!silent) setLoading(true);
-      const res = await fetch(`${API_BASE}/api/training/intel`);
+      const res = await fetch(`${API_BASE}/api/training/intel?limit=250`);
       const json = await res.json();
       if (json.success) {
         setIntelList(json.data || []);
@@ -199,31 +198,26 @@ export default function ClientIntelPage() {
 
   const filteredIntel = useMemo(() => {
     return intelList.filter((item) => {
-      if (tempFilter && item.lead_temperature?.toLowerCase() !== tempFilter.toLowerCase()) return false;
+      const phone = item.contact_phone || item.company_phone;
+      if (!phone) return false;
       if (search) {
         const q = search.toLowerCase();
         const matchesCompany = item.company_name?.toLowerCase().includes(q);
         const matchesContact = item.contact_name?.toLowerCase().includes(q);
         const matchesLocation = item.location?.toLowerCase().includes(q);
-        if (!matchesCompany && !matchesContact && !matchesLocation) return false;
+        const matchesPhone = String(phone).toLowerCase().includes(q);
+        if (!matchesCompany && !matchesContact && !matchesLocation && !matchesPhone) return false;
       }
       return true;
     });
-  }, [intelList, search, tempFilter]);
+  }, [intelList, search]);
 
   const stats = useMemo(() => {
-    let hot = 0;
-    let warm = 0;
-    let cold = 0;
     let synced = 0;
     for (const item of intelList) {
-      const t = item.lead_temperature?.toLowerCase();
-      if (t === 'hot') hot += 1;
-      else if (t === 'cold') cold += 1;
-      else warm += 1;
       if (item.synced_to_zoho) synced += 1;
     }
-    return { total: intelList.length, hot, warm, cold, synced };
+    return { total: intelList.length, synced };
   }, [intelList]);
 
   return (
@@ -234,7 +228,7 @@ export default function ClientIntelPage() {
           <div>
             <div className="eyebrow" style={{ color: '#2563eb', marginBottom: '0.25rem' }}>Client 360° Intelligence</div>
             <h3 style={{ margin: '0 0 0.35rem 0', fontSize: '1.4rem', color: '#0f172a' }}>
-              🏢 Client Intel Hub
+              🏢 Client Details Hub
             </h3>
             <p style={{ margin: 0, color: '#475569', fontSize: '0.9rem', maxWidth: '780px' }}>
               Real audited corporate data (Turnover, Employees, Plants from MCA) and call speech insights for prospect clients dialed by BD executives.
@@ -267,14 +261,6 @@ export default function ClientIntelPage() {
           <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '12px', padding: '0.75rem 0.95rem' }}>
             <span style={{ fontSize: '0.74rem', color: '#64748b', fontWeight: 600 }}>Total Clients Dialed</span>
             <div style={{ fontSize: '1.35rem', fontWeight: 800, color: '#0f172a', marginTop: '0.1rem' }}>{stats.total}</div>
-          </div>
-          <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '12px', padding: '0.75rem 0.95rem' }}>
-            <span style={{ fontSize: '0.74rem', color: '#991b1b', fontWeight: 600 }}>🔥 Hot Leads</span>
-            <div style={{ fontSize: '1.35rem', fontWeight: 800, color: '#b91c1c', marginTop: '0.1rem' }}>{stats.hot}</div>
-          </div>
-          <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '12px', padding: '0.75rem 0.95rem' }}>
-            <span style={{ fontSize: '0.74rem', color: '#92400e', fontWeight: 600 }}>☀️ Warm Prospects</span>
-            <div style={{ fontSize: '1.35rem', fontWeight: 800, color: '#d97706', marginTop: '0.1rem' }}>{stats.warm}</div>
           </div>
           <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '12px', padding: '0.75rem 0.95rem' }}>
             <span style={{ fontSize: '0.74rem', color: '#166534', fontWeight: 600 }}>✅ Synced to Zoho CRM</span>
@@ -476,19 +462,8 @@ export default function ClientIntelPage() {
               placeholder="Search by company, contact, or city..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              style={{ padding: '0.45rem 0.75rem', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.84rem', width: '240px' }}
+              style={{ padding: '0.45rem 0.75rem', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.84rem', width: '260px' }}
             />
-
-            <select
-              value={tempFilter}
-              onChange={(e) => setTempFilter(e.target.value)}
-              style={{ padding: '0.45rem 0.75rem', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.84rem', background: '#fff' }}
-            >
-              <option value="">All Temperatures</option>
-              <option value="Hot">🔥 Hot Leads</option>
-              <option value="Warm">☀️ Warm Leads</option>
-              <option value="Cold">❄️ Cold Leads</option>
-            </select>
           </div>
         </div>
 

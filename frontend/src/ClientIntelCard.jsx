@@ -141,21 +141,6 @@ function FieldDisplay({ label, field, fallback = 'Not available', isLink = false
   );
 }
 
-function tempBadge(temp = '') {
-  if (!temp) return null;
-  const t = String(temp).toLowerCase();
-  if (t === 'hot') {
-    return { bg: '#fee2e2', text: '#991b1b', border: '#fca5a5', icon: '🔥', label: 'HOT' };
-  }
-  if (t === 'warm') {
-    return { bg: '#fef3c7', text: '#92400e', border: '#fcd34d', icon: '☀️', label: 'WARM' };
-  }
-  if (t === 'cold') {
-    return { bg: '#e0f2fe', text: '#075985', border: '#bae6fd', icon: '❄️', label: 'COLD' };
-  }
-  return null;
-}
-
 export default function ClientIntelCard({ intel, onSyncZoho, syncing = false, callId = null, onFieldUpdated = null }) {
   const [copied, setCopied] = useState(false);
   const [activeEvidence, setActiveEvidence] = useState(null);
@@ -179,7 +164,12 @@ export default function ClientIntelCard({ intel, onSyncZoho, syncing = false, ca
   const getVal = (f) => (f && typeof f === 'object' && 'value' in f ? f.value : f) || null;
   const getSrc = (f) => (f && typeof f === 'object' && 'source' in f ? f.source : null) || '';
 
-  const companyName = getVal(secA?.company_name) || 'Unnamed Company';
+  const rawCompanyName = getVal(secA?.company_name);
+  const isGenericOrPhone = (name) => !name || /^(enterprise|client enterprise|target enterprise|unnamed company)/i.test(String(name).trim()) || /^\+?\d[\d\s-]{6,16}$/.test(String(name).trim()) || String(name).includes('Enterprise (');
+  const companyName = isGenericOrPhone(rawCompanyName) ? null : rawCompanyName;
+  const clientPhone = getVal(secB?.phone || secB?.contact_phone || secA?.company_phone);
+  const cardTitle = companyName || (clientPhone ? `Call with ${clientPhone}` : 'Client Prospect');
+
   const cin = getVal(secA?.cin);
   const turnover = getVal(secA?.annual_turnover);
   const turnoverSrc = getSrc(secA?.annual_turnover);
@@ -214,8 +204,6 @@ export default function ClientIntelCard({ intel, onSyncZoho, syncing = false, ca
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   }
-
-  const tb = secC ? tempBadge(getVal(secC.lead_temperature)) : null;
 
   async function handleSaveManualEdit() {
     if (!callId || !activeEvidence) return;
@@ -260,7 +248,7 @@ export default function ClientIntelCard({ intel, onSyncZoho, syncing = false, ca
           <span style={{ fontSize: '0.72rem', fontWeight: 800, padding: '0.2rem 0.6rem', borderRadius: '6px', background: '#e0e7ff', color: '#3730a3', textTransform: 'uppercase' }}>
             Unified Dossier
           </span>
-          <strong style={{ fontSize: '1.05rem', color: '#0f172a' }}>{companyName}</strong>
+          <strong style={{ fontSize: '1.05rem', color: '#0f172a' }}>{cardTitle}</strong>
           {cin ? (
             <span style={{ fontSize: '0.74rem', color: '#16a34a', background: '#dcfce7', padding: '0.15rem 0.5rem', borderRadius: '6px', fontWeight: 700 }}>
               🛡️ MCA CIN: {cin}
@@ -326,7 +314,7 @@ export default function ClientIntelCard({ intel, onSyncZoho, syncing = false, ca
           </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem', fontSize: '0.82rem' }}>
-            <FieldDisplay label="Company Name" field={secA?.company_name} />
+            <FieldDisplay label="Company Name" field={companyName} fallback="Not available" />
             <FieldDisplay label="CIN" field={secA?.cin} />
             <FieldDisplay label="Annual Turnover" field={secA?.annual_turnover} />
             <FieldDisplay label="Company Type" field={secA?.company_type} />
@@ -374,13 +362,13 @@ export default function ClientIntelCard({ intel, onSyncZoho, syncing = false, ca
           {secB ? (
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem', fontSize: '0.82rem' }}>
               <FieldDisplay label="Contact Name" field={secB.contact_name} fallback="Not mentioned in call" onShowEvidence={setActiveEvidence} />
-              <FieldDisplay label="Designation" field={secB.designation || secB.contact_designation} fallback="Not stated" onShowEvidence={setActiveEvidence} />
-              <FieldDisplay label="Department" field={secB.department || secB.contact_department} fallback="Not stated" onShowEvidence={setActiveEvidence} />
+              <FieldDisplay label="Designation" field={secB.contact_name ? (secB.designation || secB.contact_designation) : null} fallback="Not stated" onShowEvidence={setActiveEvidence} />
+              <FieldDisplay label="Department" field={secB.contact_name ? (secB.department || secB.contact_department) : null} fallback="Not stated" onShowEvidence={setActiveEvidence} />
               <FieldDisplay label="Company Headcount" field={secB.company_headcount || secA?.employee_count} fallback="Not available" onShowEvidence={setActiveEvidence} />
               <FieldDisplay label="Phone" field={secB.phone || secB.contact_phone} fallback="Not stated" onShowEvidence={setActiveEvidence} />
               <FieldDisplay label="Email" field={secB.email || secB.contact_email} fallback="Not stated" onShowEvidence={setActiveEvidence} />
-              <FieldDisplay label="Seniority" field={secB.seniority} fallback="Not stated" onShowEvidence={setActiveEvidence} />
-              <FieldDisplay label="Decision Authority" field={secB.decision_authority || secB.decision_maker} fallback="Not stated" onShowEvidence={setActiveEvidence} />
+              <FieldDisplay label="Seniority" field={secB.contact_name ? secB.seniority : null} fallback="Not stated" onShowEvidence={setActiveEvidence} />
+              <FieldDisplay label="Decision Authority" field={secB.contact_name ? (secB.decision_authority || secB.decision_maker) : null} fallback="Not stated" onShowEvidence={setActiveEvidence} />
             </div>
           ) : (
             <div style={{ padding: '2rem 1rem', textAlign: 'center', color: '#94a3b8', fontSize: '0.84rem' }}>
@@ -408,26 +396,9 @@ export default function ClientIntelCard({ intel, onSyncZoho, syncing = false, ca
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', borderBottom: '1px solid #e2e8f0', paddingBottom: '0.45rem' }}>
             <span style={{ fontSize: '1.05rem' }}>🎯</span>
             <strong style={{ fontSize: '0.9rem', color: '#1e293b' }}>C. Sales Intelligence</strong>
-            {tb ? (
-              <span
-                style={{
-                  marginLeft: 'auto',
-                  fontSize: '0.72rem',
-                  fontWeight: 800,
-                  padding: '0.15rem 0.5rem',
-                  borderRadius: '6px',
-                  background: tb.bg,
-                  color: tb.text,
-                  border: `1px solid ${tb.border}`,
-                }}
-              >
-                {tb.icon} {tb.label}
-              </span>
-            ) : (
-              <span style={{ fontSize: '0.68rem', color: '#64748b', marginLeft: 'auto' }}>
-                {secC ? 'Call Intelligence' : 'Pre-Pitch'}
-              </span>
-            )}
+            <span style={{ fontSize: '0.68rem', color: '#64748b', marginLeft: 'auto' }}>
+              {secC ? 'Call Intelligence' : 'Pre-Pitch'}
+            </span>
           </div>
 
           {secC ? (

@@ -69,7 +69,22 @@ function sanitizePhone(value = '') {
 export async function initializeDb() {
   const SQL = await initSqlJs();
   const fileBuffer = fs.existsSync(dbPath) ? fs.readFileSync(dbPath) : null;
-  db = fileBuffer?.length ? new SQL.Database(fileBuffer) : new SQL.Database();
+  
+  if (fileBuffer && fileBuffer.length) {
+    try {
+      db = new SQL.Database(fileBuffer);
+      // Test running a simple query to ensure the header and schema are valid
+      db.run('SELECT 1;');
+    } catch (err) {
+      console.warn('[DB] Corrupted or non-database file detected, auto-healing with fresh DB:', err.message);
+      try {
+        fs.renameSync(dbPath, `${dbPath}.corrupt_${Date.now()}`);
+      } catch (_) {}
+      db = new SQL.Database();
+    }
+  } else {
+    db = new SQL.Database();
+  }
 
   db.run(`
     CREATE TABLE IF NOT EXISTS users (
@@ -2887,22 +2902,27 @@ export function getClientIntelById(id) {
   return get('SELECT * FROM client_intel WHERE id = ?', [String(id)]);
 }
 
-export function listClientIntel({ limit = 50, search = '', temperature = '' } = {}) {
-  const conditions = ['1=1'];
+export function listClientIntel({ limit = 250, search = '', temperature = '' } = {}) {
+  const conditions = ['(ci.contact_phone IS NOT NULL AND ci.contact_phone != "" OR c.client_phone IS NOT NULL AND c.client_phone != "")'];
   const params = [];
 
   if (search) {
-    conditions.push('(company_name LIKE ? OR contact_name LIKE ? OR location LIKE ?)');
+    conditions.push('(ci.company_name LIKE ? OR ci.contact_name LIKE ? OR ci.location LIKE ?)');
     params.push(`%${search}%`, `%${search}%`, `%${search}%`);
   }
   if (temperature) {
-    conditions.push('LOWER(lead_temperature) = LOWER(?)');
+    conditions.push('LOWER(ci.lead_temperature) = LOWER(?)');
     params.push(temperature);
   }
 
-  params.push(limit);
+  params.push(Number(limit) || 250);
   return all(
-    `SELECT * FROM client_intel WHERE ${conditions.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`,
+    `SELECT ci.* 
+     FROM client_intel ci 
+     LEFT JOIN calls c ON (ci.target_id = c.id OR ci.call_id = c.id) 
+     WHERE ${conditions.join(' AND ')} 
+     ORDER BY COALESCE(c.created_at, ci.created_at) DESC 
+     LIMIT ?`,
     params,
   );
 }

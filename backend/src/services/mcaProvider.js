@@ -1,7 +1,7 @@
 /**
  * MCA Data Provider Adapter
  * 
- * Interacts with licensed MCA corporate data providers (Surepass / Attestr / Probe42 / Tofler).
+ * Interacts with licensed MCA corporate data providers (Attestr / Surepass / Probe42).
  * 
  * Exports:
  * - searchByName(companyName) -> [{ cin, name, state, status, incorporation_date }]
@@ -17,7 +17,8 @@
 function getProviderConfig() {
   const apiKey = String(process.env.MCA_PROVIDER_API_KEY || '').trim();
   const baseUrl = String(process.env.MCA_PROVIDER_BASE_URL || '').trim().replace(/\/+$/, '');
-  return { apiKey, baseUrl, isConfigured: Boolean(apiKey) };
+  const isAttestr = baseUrl.includes('attestr.com');
+  return { apiKey, baseUrl, isConfigured: Boolean(apiKey), isAttestr };
 }
 
 /**
@@ -49,7 +50,6 @@ async function fetchWithRetry(url, options = {}, retries = 1, timeoutMs = 10000)
       lastError = err;
       attempt += 1;
       if (attempt <= retries) {
-        // Small backoff before retry
         await new Promise((resolve) => setTimeout(resolve, 800));
       }
     }
@@ -66,14 +66,43 @@ export async function searchByName(companyName = '') {
   const query = String(companyName || '').trim();
   if (!query) return [];
 
-  const { apiKey, baseUrl, isConfigured } = getProviderConfig();
+  const { apiKey, baseUrl, isConfigured, isAttestr } = getProviderConfig();
 
   if (!isConfigured) {
     throw new Error('MCA Data provider not configured. Please set MCA_PROVIDER_API_KEY in backend/.env');
   }
 
-  const endpoint = `${baseUrl}/company/search`;
   try {
+    if (isAttestr) {
+      const endpoint = `${baseUrl}/public/corpx/business/autocomplete`;
+      const payload = await fetchWithRetry(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Basic ${apiKey}`,
+        },
+        body: JSON.stringify({ businessName: query }),
+      });
+
+      const list = Array.isArray(payload?.results)
+        ? payload.results
+        : Array.isArray(payload?.data)
+        ? payload.data
+        : Array.isArray(payload)
+        ? payload
+        : [];
+
+      return list.map((c) => ({
+        cin: c.cin || c.identification_number || c.reg || '',
+        name: c.businessName || c.company_name || c.name || '',
+        state: c.state || c.registered_state || '',
+        status: c.status || 'Active',
+        incorporation_date: c.incorporationDate || c.incorporation_date || null,
+      }));
+    }
+
+    // Default / Surepass format
+    const endpoint = `${baseUrl}/company/search`;
     const payload = await fetchWithRetry(endpoint, {
       method: 'POST',
       headers: {
@@ -112,14 +141,39 @@ export async function getMasterData(cin = '') {
   const cleanCin = String(cin || '').trim();
   if (!cleanCin) throw new Error('CIN is required');
 
-  const { apiKey, baseUrl, isConfigured } = getProviderConfig();
+  const { apiKey, baseUrl, isConfigured, isAttestr } = getProviderConfig();
 
   if (!isConfigured) {
     throw new Error('MCA Data provider not configured. Please set MCA_PROVIDER_API_KEY in backend/.env');
   }
 
-  const endpoint = `${baseUrl}/company/${encodeURIComponent(cleanCin)}/master-data`;
   try {
+    if (isAttestr) {
+      const endpoint = `${baseUrl}/public/corpx/business/master`;
+      const payload = await fetchWithRetry(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Basic ${apiKey}`,
+        },
+        body: JSON.stringify({ reg: cleanCin }),
+      });
+
+      const d = payload?.data || payload || {};
+      return {
+        name: d.businessName || d.legalName || d.company_name || d.name || null,
+        type: d.classification || d.company_type || d.class_of_company || null,
+        status: d.status || d.company_status || null,
+        registered_address: d.registeredAddress || d.address || null,
+        state: d.state || null,
+        incorporation_date: d.incorporationDate || d.incorporation_date || null,
+        nic_code: d.nic_code || null,
+        nic_description: d.activityDescription || d.nic_description || null,
+      };
+    }
+
+    // Default / Surepass format
+    const endpoint = `${baseUrl}/company/${encodeURIComponent(cleanCin)}/master-data`;
     const payload = await fetchWithRetry(endpoint, {
       method: 'GET',
       headers: {
@@ -152,14 +206,32 @@ export async function getFinancials(cin = '') {
   const cleanCin = String(cin || '').trim();
   if (!cleanCin) throw new Error('CIN is required');
 
-  const { apiKey, baseUrl, isConfigured } = getProviderConfig();
+  const { apiKey, baseUrl, isConfigured, isAttestr } = getProviderConfig();
 
   if (!isConfigured) {
     throw new Error('MCA Data provider not configured. Please set MCA_PROVIDER_API_KEY in backend/.env');
   }
 
-  const endpoint = `${baseUrl}/company/${encodeURIComponent(cleanCin)}/financials`;
   try {
+    if (isAttestr) {
+      // In Attestr, authorized & paid-up capital are part of business master
+      const endpoint = `${baseUrl}/public/corpx/business/master`;
+      const payload = await fetchWithRetry(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Basic ${apiKey}`,
+        },
+        body: JSON.stringify({ reg: cleanCin }),
+      });
+      const d = payload?.data || payload || {};
+      return {
+        financial_year: d.latestFinancialYear || null,
+        turnover_inr: d.turnover_inr ?? d.paidUpCapital ?? null,
+      };
+    }
+
+    const endpoint = `${baseUrl}/company/${encodeURIComponent(cleanCin)}/financials`;
     const payload = await fetchWithRetry(endpoint, {
       method: 'GET',
       headers: {

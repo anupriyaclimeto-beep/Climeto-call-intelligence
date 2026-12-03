@@ -12,7 +12,7 @@ import { createApp } from './createApp.js';
 import { createSupabaseBridge } from './services/supabaseBridge.js';
 import { syncManyreachEvents } from './jobs/manyreachSyncSkeleton.js';
 import { autoResumeWhatsAppSessions } from './services/whatsappBridge.js';
-import { syncZohoAccounts, syncZohoCrm } from './services/zohoSync.js';
+import { syncZohoAccounts, syncZohoCrm, syncZohoCalls } from './services/zohoSync.js';
 import { syncZohoEmails } from './services/zohoEmailSync.js';
 import {
   enqueueLiveCallEvaluation,
@@ -210,6 +210,15 @@ app.listen(port, () => {
         }
       } catch (err) {
         console.warn(`[Zoho CRM] ${label} sync error:`, err.message);
+      }
+
+      try {
+        const callsRes = await syncZohoCalls({ maxPages: 5 });
+        if (label === 'Initial' || callsRes?.inserted > 0 || callsRes?.updated > 0) {
+          console.log(`[Zoho Calls] ${label} sync:`, callsRes);
+        }
+      } catch (err) {
+        console.warn(`[Zoho Calls] ${label} sync error:`, err.message);
       }
 
       try {

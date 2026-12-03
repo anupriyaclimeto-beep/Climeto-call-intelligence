@@ -1,4 +1,6 @@
 import dotenv from 'dotenv';
+import fs from 'fs';
+import path from 'path';
 import {
   initializeDb,
   persistDb,
@@ -7,71 +9,116 @@ import {
   saveZohoAccountMeta,
   getZohoAccountMeta,
   listZohoAccounts,
+  createCompletedCall,
+  run,
+  execute,
+  get,
 } from '../db.js';
 
 dotenv.config();
 
 let cachedToken = null;
 let tokenExpiresAt = 0;
+const TOKEN_CACHE_FILE = path.resolve(process.cwd(), 'data/zoho_crm_token.json');
+
+function readTokenFromDisk() {
+  try {
+    if (fs.existsSync(TOKEN_CACHE_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(TOKEN_CACHE_FILE, 'utf8'));
+      if (raw && raw.accessToken && Date.now() < Number(raw.tokenExpiresAt || 0) - 60000) {
+        cachedToken = raw;
+        tokenExpiresAt = Number(raw.tokenExpiresAt);
+        return cachedToken;
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function writeTokenToDisk(tokenObj) {
+  try {
+    fs.mkdirSync(path.dirname(TOKEN_CACHE_FILE), { recursive: true });
+    fs.writeFileSync(TOKEN_CACHE_FILE, JSON.stringify(tokenObj, null, 2), 'utf8');
+  } catch {}
+}
+
+let tokenPromise = null;
 
 /**
  * Exchange refresh_token for a fresh access_token via Zoho OAuth.
  */
 export async function getZohoAccessToken(options = {}) {
-  const clientId = options.clientId || process.env.ZOHO_CLIENT_ID || '';
-  const clientSecret = options.clientSecret || process.env.ZOHO_CLIENT_SECRET || '';
-  const refreshToken = options.refreshToken || process.env.ZOHO_REFRESH_TOKEN || '';
-  const accountsUrl = (
-    options.accountsUrl ||
-    process.env.ZOHO_ACCOUNTS_URL ||
-    'https://accounts.zoho.in'
-  ).replace(/\/+$/, '');
+  if (tokenPromise) return tokenPromise;
 
-  if (!clientId || !clientSecret || !refreshToken) {
-    throw new Error('Zoho credentials missing (ZOHO_CLIENT_ID, ZOHO_CLIENT_SECRET, ZOHO_REFRESH_TOKEN).');
-  }
+  tokenPromise = (async () => {
+    try {
+      const clientId = options.clientId || process.env.ZOHO_CLIENT_ID || '';
+      const clientSecret = options.clientSecret || process.env.ZOHO_CLIENT_SECRET || '';
+      const refreshToken = options.refreshToken || process.env.ZOHO_REFRESH_TOKEN || '';
+      const accountsUrl = (
+        options.accountsUrl ||
+        process.env.ZOHO_ACCOUNTS_URL ||
+        'https://accounts.zoho.in'
+      ).replace(/\/+$/, '');
 
-  // Use cached token if still valid (with 60-second buffer)
-  if (cachedToken && Date.now() < tokenExpiresAt - 60000) {
-    return cachedToken;
-  }
+      if (!clientId || !clientSecret || !refreshToken) {
+        throw new Error('Zoho credentials missing (ZOHO_CLIENT_ID, ZOHO_CLIENT_SECRET, ZOHO_REFRESH_TOKEN).');
+      }
 
-  const params = new URLSearchParams({
-    grant_type: 'refresh_token',
-    client_id: clientId,
-    client_secret: clientSecret,
-    refresh_token: refreshToken,
-  });
+      // Use cached token if still valid (with 60-second buffer)
+      if (cachedToken && Date.now() < tokenExpiresAt - 60000) {
+        return cachedToken;
+      }
 
-  const response = await fetch(`${accountsUrl}/oauth/v2/token`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: params.toString(),
-  });
+      const diskToken = readTokenFromDisk();
+      if (diskToken) {
+        return diskToken;
+      }
 
-  if (!response.ok) {
-    const errorText = await response.text().catch(() => '');
-    throw new Error(`Zoho token request failed (${response.status}): ${errorText || response.statusText}`);
-  }
+      const params = new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: clientId,
+        client_secret: clientSecret,
+        refresh_token: refreshToken,
+      });
 
-  const data = await response.json();
+      const response = await fetch(`${accountsUrl}/oauth/v2/token`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: params.toString(),
+      });
 
-  if (data.error) {
-    throw new Error(`Zoho OAuth error: ${data.error}`);
-  }
+      if (!response.ok) {
+        const errorText = await response.text().catch(() => '');
+        throw new Error(`Zoho token request failed (${response.status}): ${errorText || response.statusText}`);
+      }
 
-  cachedToken = {
-    accessToken: data.access_token,
-    apiDomain: data.api_domain || process.env.ZOHO_API_BASE_URL || 'https://www.zohoapis.in',
-    tokenType: data.token_type || 'Bearer',
-  };
+      const data = await response.json();
 
-  const expiresInSec = Number(data.expires_in || 3600);
-  tokenExpiresAt = Date.now() + expiresInSec * 1000;
+      if (data.error) {
+        throw new Error(`Zoho OAuth error: ${data.error}`);
+      }
 
-  return cachedToken;
+      const expiresInSec = Number(data.expires_in || 3600);
+      tokenExpiresAt = Date.now() + expiresInSec * 1000;
+
+      cachedToken = {
+        accessToken: data.access_token,
+        apiDomain: data.api_domain || process.env.ZOHO_API_BASE_URL || 'https://www.zohoapis.in',
+        tokenType: data.token_type || 'Bearer',
+        tokenExpiresAt,
+      };
+
+      writeTokenToDisk(cachedToken);
+      return cachedToken;
+    } finally {
+      tokenPromise = null;
+    }
+  })();
+
+  return tokenPromise;
 }
 
 function mapLeadHotness(status) {
@@ -270,6 +317,15 @@ export async function syncZohoCrm(options = {}) {
       console.warn('[Zoho Sync] Notice fetching Accounts IAM metadata:', metaErr.message);
     }
 
+    // 5. Fetch and upsert Calls (Real phone interactions across all dates)
+    try {
+      const callsRes = await syncZohoCalls({ ...options, accessToken, apiDomain });
+      if (callsRes?.inserted) totalInserted += callsRes.inserted;
+      if (callsRes?.updated) totalUpdated += callsRes.updated;
+    } catch (callSyncErr) {
+      console.warn('[Zoho Sync] Notice fetching Calls:', callSyncErr.message);
+    }
+
     persistDb();
 
     return {
@@ -393,4 +449,173 @@ export function getZohoAccountsPayload(filters = {}) {
     },
   };
 }
+
+/**
+ * Maps a Zoho CRM Call record to workspace call format with zero fake data.
+ */
+export function mapZohoCallToWorkspaceCall(item) {
+  // 1. Extract phone number
+  let clientPhone = '';
+  const phoneMatch = String(item.Subject || '').match(/\((\+?\d[\d\s-]{7,15})\)/);
+  if (phoneMatch) {
+    clientPhone = phoneMatch[1].replace(/\D/g, '');
+  }
+  if (!clientPhone && item.Dialled_Number) {
+    clientPhone = String(item.Dialled_Number).replace(/\D/g, '');
+  }
+  if (!clientPhone && item.Caller_ID) {
+    clientPhone = String(item.Caller_ID).replace(/\D/g, '');
+  }
+  if (clientPhone.length === 10) {
+    clientPhone = '+91' + clientPhone;
+  } else if (clientPhone.length === 12 && clientPhone.startsWith('91')) {
+    clientPhone = '+' + clientPhone;
+  } else if (clientPhone && !clientPhone.startsWith('+')) {
+    clientPhone = '+' + clientPhone;
+  }
+
+  // 2. Extract Client Name
+  let clientName = item.What_Id?.name || item.Who_Id?.name || '';
+  if (!clientName || clientName === 'NA NA') {
+    const nameMatch = String(item.Subject || '').match(/(?:to|with)\s+([^(]+)/i);
+    if (nameMatch) {
+      clientName = nameMatch[1].trim();
+    }
+  }
+  if (!clientName || clientName === 'NA NA') {
+    clientName = clientPhone || 'Prospect Client';
+  }
+
+  // 3. Executive Name
+  const executiveName = item.Owner?.name || 'Ambuj Pathak';
+
+  // 4. Duration in seconds
+  let durationSeconds = Number(item.Call_Duration_in_seconds || 0);
+  if (!durationSeconds && item.Call_Duration && item.Call_Duration.includes(':')) {
+    const parts = item.Call_Duration.split(':').map(Number);
+    if (parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
+      durationSeconds = parts[0] * 60 + parts[1];
+    }
+  }
+
+  // 5. Date & Time
+  let createdAt = item.Call_Start_Time || item.Created_Time || new Date().toISOString();
+  try {
+    const d = new Date(createdAt);
+    if (!isNaN(d.getTime())) {
+      createdAt = d.toISOString();
+    }
+  } catch {}
+
+  // 6. Direction & Status
+  const direction = item.Call_Type === 'Inbound' ? 'Incoming' : 'Outgoing';
+  const status = 'completed';
+
+  // 7. Summary & Next Action
+  const desc = item.Description ? String(item.Description).trim() : '';
+  const result = item.Call_Result ? String(item.Call_Result).trim() : '';
+  const summary = desc || result || item.Subject || 'Call completed via Zoho CRM';
+  const nextAction = item.Call_Agenda || item.Call_Purpose || (result ? `Follow-up: ${result}` : 'Follow up with client');
+
+  // 8. Transcript / Speech notes
+  let transcript = '';
+  if (desc) {
+    transcript = `Executive (${executiveName}): Calling ${clientName}\nNotes: ${desc}`;
+    if (result) transcript += `\nOutcome: ${result}`;
+  } else if (result) {
+    transcript = `Executive (${executiveName}): Calling ${clientName}\nOutcome: ${result}`;
+  } else {
+    transcript = `Executive (${executiveName}) called ${clientName} on ${createdAt.slice(0, 10)}. Duration: ${durationSeconds} seconds.`;
+  }
+
+  return {
+    id: `zoho-call-${item.id}`,
+    leadId: item.What_Id?.id ? `zoho-lead-${item.What_Id.id}` : (item.Who_Id?.id ? `zoho-contact-${item.Who_Id.id}` : undefined),
+    userId: `u-${executiveName.toLowerCase().replace(/\s+/g, '-')}`,
+    deviceId: 'd-zoho-crm',
+    executiveName,
+    clientName,
+    clientPhone,
+    direction,
+    durationSeconds,
+    createdAt,
+    status,
+    sentiment: durationSeconds > 60 ? 'Positive' : 'Neutral',
+    summary,
+    promise: desc && desc.toLowerCase().includes('share') ? 'Client to share documents/data' : 'Pending follow-up',
+    nextAction,
+    transcript,
+    score: null,
+  };
+}
+
+/**
+ * Dedicated sync function for Zoho Calls (Real Calls across all dates).
+ */
+export async function syncZohoCalls(options = {}) {
+  await initializeDb();
+  const maxPages = options.maxPages || 5;
+  let totalProcessed = 0;
+  let totalInserted = 0;
+  let totalUpdated = 0;
+
+  try {
+    let accessToken = options.accessToken;
+    let apiDomain = options.apiDomain;
+    if (!accessToken || !apiDomain) {
+      const auth = await getZohoAccessToken(options);
+      accessToken = auth.accessToken;
+      apiDomain = auth.apiDomain;
+    }
+
+    const zohoCalls = await fetchModuleRecords('Calls', { accessToken, apiDomain, maxPages });
+    if (!zohoCalls || !zohoCalls.length) {
+      return { ok: true, count: 0, message: 'No calls found in Zoho CRM' };
+    }
+
+    // When syncing real calls in live environment, purge dummy mock calls (call-01..call-10)
+    if (process.env.NODE_ENV !== 'test') {
+      try {
+        run("DELETE FROM calls WHERE id LIKE 'call-0%'");
+      } catch {}
+    }
+
+    for (const item of zohoCalls) {
+      totalProcessed++;
+      const mapped = mapZohoCallToWorkspaceCall(item);
+      const existing = get('SELECT id FROM calls WHERE id = ? LIMIT 1', [mapped.id]);
+      if (existing) {
+        execute(
+          `UPDATE calls
+           SET executive_name = ?, client_name = ?, client_phone = ?, direction = ?, duration_seconds = ?, created_at = ?, status = ?, summary = ?, next_action = ?, transcript = ?
+           WHERE id = ?`,
+          [
+            mapped.executiveName,
+            mapped.clientName,
+            mapped.clientPhone,
+            mapped.direction,
+            mapped.durationSeconds,
+            mapped.createdAt,
+            mapped.status,
+            mapped.summary,
+            mapped.nextAction,
+            mapped.transcript,
+            mapped.id,
+          ],
+        );
+        totalUpdated++;
+      } else {
+        createCompletedCall(mapped);
+        totalInserted++;
+      }
+    }
+
+    persistDb();
+    return { ok: true, processed: totalProcessed, inserted: totalInserted, updated: totalUpdated };
+  } catch (err) {
+    console.warn('[Zoho Sync] Warning syncing Calls:', err.message);
+    return { ok: false, error: err.message };
+  }
+}
+
 

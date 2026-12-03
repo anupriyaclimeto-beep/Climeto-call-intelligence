@@ -62,7 +62,6 @@ export default function PitchTrainingPage() {
 
   // 360° Client Intel states
   const [intelSearch, setIntelSearch] = useState('');
-  const [intelTempFilter, setIntelTempFilter] = useState('');
   const [lookupQuery, setLookupQuery] = useState('');
   const [lookupResult, setLookupResult] = useState(null);
   const [lookingUp, setLookingUp] = useState(false);
@@ -573,7 +572,6 @@ export default function PitchTrainingPage() {
 
   const filteredIntel = useMemo(() => {
     return clientIntelList.filter((item) => {
-      if (intelTempFilter && item.lead_temperature?.toLowerCase() !== intelTempFilter.toLowerCase()) return false;
       if (intelSearch) {
         const q = intelSearch.toLowerCase();
         const matchesCompany = item.company_name?.toLowerCase().includes(q);
@@ -583,7 +581,7 @@ export default function PitchTrainingPage() {
       }
       return true;
     });
-  }, [clientIntelList, intelSearch, intelTempFilter]);
+  }, [clientIntelList, intelSearch]);
 
   return (
     <section className="page-stack" style={{ gap: '1.15rem' }}>

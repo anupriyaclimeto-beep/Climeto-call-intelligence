@@ -1,5 +1,5 @@
 import { enrichCompanyProfile } from './companyIntelEnricher.js';
-import { getCallById, getLeadById, upsertClientIntel } from '../db.js';
+import { getCallById, getLeadById, upsertClientIntel, get, all } from '../db.js';
 
 function getGeminiConfig() {
   const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
@@ -53,6 +53,11 @@ export function isInvalidPersonName(name = '', execName = '') {
   if (!name || typeof name !== 'string') return true;
   const clean = name.trim().toLowerCase().replace(/[.,\/#!$%\^&\*;:{}=\-_`~()]/g, '');
   if (!clean || clean.length < 2) return true;
+
+  // Placeholder / dummy patterns from Zoho or test data
+  if (/\b(fn\s*ln|na\s*na|prospect.*|\+?\d+)\b/i.test(name.trim())) return true;
+  if (/^(fn\s*ln|na\s*na|na|null|undefined|not disclosed|not stated|none)$/i.test(clean)) return true;
+  if (/\b(na)$/i.test(clean) && clean.length <= 4) return true;
 
   // Digits indicate phone numbers or auto-generated prospect IDs (e.g. 'Prospect 8826893333')
   if (/\d/.test(name)) return true;
@@ -108,9 +113,9 @@ export function isInvalidPersonName(name = '', execName = '') {
   return false;
 }
 
-function isInvalidCompanyName(name = '', execName = '') {
+export function isInvalidCompanyName(name = '', execName = '') {
   if (!name || typeof name !== 'string') return true;
-  const lower = name.toLowerCase();
+  const lower = name.trim().toLowerCase();
   if (
     lower.includes('bol raha') ||
     lower.includes('namaste') ||
@@ -121,6 +126,8 @@ function isInvalidCompanyName(name = '', execName = '') {
     return true;
   }
   if (lower.includes('climeto') || lower.includes('employee')) return true;
+  if (/^(fn\s*ln|na\s*na|na|not disclosed|not stated|null|undefined|none|prospect.*|prospective.*|client.*|target enterprise)$/i.test(lower)) return true;
+  if (/^(\+?\d[\d\s-]{6,16})$/.test(lower)) return true;
   if (execName) {
     const firstWord = execName.split(/\s+/)[0]?.toLowerCase();
     if (firstWord && lower.includes(firstWord)) return true;
@@ -303,9 +310,11 @@ export async function extractAndSaveClientIntel({
   if (useLiveAi && transcript) {
     const systemPrompt = `You are an elite B2B Sales Intelligence Analyst for Climeto EPR solutions in India.
 Analyze the following BD call transcript strictly. Extract the exact contact details and sales intelligence for the PROSPECT CLIENT whom our sales executive called.
-IMPORTANT RULES:
+IMPORTANT STRICT ZERO-HALLUCINATION RULES:
 1. Our sales executive (${executiveName || 'Climeto BD'}) is NOT the client! Do NOT output our employee or Climeto as the client company or contact.
-2. NEVER hallucinate fictional details. If a specific field was not stated by the client in the call, return "Not Disclosed" or "Not Scheduled".
+2. If no specific person spoke in the call (or if the call was unattended, DNP, busy, cut, or no-response), set contact_name, contact_email, contact_designation, contact_department, seniority, and decision_maker to NULL. DO NOT GUESS "Manager", "Influencer", or any role!
+3. If no company name was stated or verified, set company_name to NULL. DO NOT invent names like "Enterprise", "Client", or use phone numbers.
+4. If a field was not explicitly stated in the call transcript, return null. ZERO GUESSING. ZERO HALLUCINATION.
 
 Return ONLY valid JSON matching this schema:
 {
@@ -314,18 +323,18 @@ Return ONLY valid JSON matching this schema:
   "location_hint": "City/state if mentioned or null",
   "contact_name": "Full name of prospect client or null",
   "contact_email": "Business email if mentioned or null",
-  "contact_designation": "Role (e.g. Procurement Manager, Director, EHS Head)",
-  "contact_department": "Department (e.g. Procurement, EHS, Operations)",
-  "contact_phone": "Phone if stated",
-  "decision_maker": "Decision Maker | Influencer | Gatekeeper",
-  "seniority": "CXO | Director | Manager | Executive",
-  "lead_temperature": "Hot | Warm | Cold",
+  "contact_designation": "Role if mentioned or null",
+  "contact_department": "Department if mentioned or null",
+  "contact_phone": "Phone if stated or null",
+  "decision_maker": "Decision Maker | Influencer | Gatekeeper or null",
+  "seniority": "CXO | Director | Manager | Executive or null",
+  "lead_temperature": "Hot | Warm | Cold or null",
   "lead_source": "Calling",
-  "client_requirement": "Exact EPR waste or packaging requirement discussed",
-  "current_vendor": "Current PRO vendor if named, or 'Not Disclosed'",
-  "main_problem": "Primary pain point or challenge discussed, or 'Not Disclosed'",
-  "budget": "Budget if discussed, else 'Not Disclosed'",
-  "next_followup": "Specific callback time/date agreed upon, else 'Not Scheduled'"
+  "client_requirement": "Exact EPR waste or packaging requirement discussed or null",
+  "current_vendor": "Current PRO vendor if named, else null",
+  "main_problem": "Primary pain point or challenge discussed, else null",
+  "budget": "Budget if discussed, else null",
+  "next_followup": "Specific callback time/date agreed upon, else null"
 }`;
 
     try {
@@ -385,18 +394,24 @@ Return ONLY valid JSON matching this schema:
     };
   }
 
-  // Ensure target company is NOT Climeto or executive name
-  let targetCompany = extracted.company_name || companyName || clientName || (phone ? `Client (${phone})` : 'Target Enterprise');
+  // Ensure target company is NOT Climeto, executive name, or phone number
+  let targetCompany = extracted.company_name || companyName || '';
   if (isInvalidCompanyName(targetCompany, executiveName)) {
-    targetCompany = (phone ? `Client (${phone})` : 'Target Enterprise');
+    targetCompany = '';
   }
 
   // Now enrich Category A (Company Profile) using verified MCA registry or live website
-  const companyEnriched = await enrichCompanyProfile({
+  const companyEnriched = targetCompany ? await enrichCompanyProfile({
     companyName: targetCompany,
     domain: extracted.company_website || '',
     locationHint: extracted.location_hint || '',
-  });
+  }) : {};
+
+  const resolvedContactName = (extracted.contact_name && !isInvalidPersonName(extracted.contact_name, executiveName) && extracted.contact_name !== targetCompany)
+    ? extracted.contact_name
+    : (clientName && !isInvalidPersonName(clientName, executiveName) && clientName !== targetCompany
+        ? clientName
+        : null);
 
   const fullIntel = {
     target_type: targetType,
@@ -405,7 +420,9 @@ Return ONLY valid JSON matching this schema:
     call_id: callId || (targetType === 'call' ? targetId : null),
     
     // Category A: Company Profile (PROSPECT CLIENT COMPANY - NO FAKE DATA)
-    company_name: companyEnriched.company_name || targetCompany,
+    company_name: (companyEnriched.company_name && !isInvalidCompanyName(companyEnriched.company_name, executiveName))
+      ? companyEnriched.company_name
+      : (targetCompany || null),
     company_website: companyEnriched.company_website || null,
     industry: companyEnriched.industry || null,
     company_email: companyEnriched.company_email || null,
@@ -416,20 +433,16 @@ Return ONLY valid JSON matching this schema:
     company_type: companyEnriched.company_type || null,
     business_category: companyEnriched.business_category || null,
 
-    // Category B: Contact Person Profile (PROSPECT CLIENT CONTACT - ACTUAL DETAILS)
-    contact_name: (extracted.contact_name && !isInvalidPersonName(extracted.contact_name, executiveName) && extracted.contact_name !== targetCompany)
-      ? extracted.contact_name
-      : (clientName && !isInvalidPersonName(clientName, executiveName) && clientName !== targetCompany
-          ? clientName
-          : null),
-    contact_email: (extracted.contact_email && extracted.contact_email !== 'Business email' && extracted.contact_email !== 'Not Disclosed') ? extracted.contact_email : null,
-    contact_designation: extracted.contact_designation || null,
-    contact_department: extracted.contact_department || null,
+    // Category B: Contact Person Profile (PROSPECT CLIENT CONTACT - STRICTLY GROUNDED)
+    contact_name: resolvedContactName,
+    contact_email: resolvedContactName && extracted.contact_email && !/not disclosed|not stated|business email/i.test(extracted.contact_email) ? extracted.contact_email : null,
+    contact_designation: resolvedContactName && extracted.contact_designation && !/not disclosed|not stated/i.test(extracted.contact_designation) ? extracted.contact_designation : null,
+    contact_department: resolvedContactName && extracted.contact_department && !/not disclosed|not stated/i.test(extracted.contact_department) ? extracted.contact_department : null,
     contact_phone: (extracted.contact_phone && isPhoneInTranscript(extracted.contact_phone, transcript) && !isInvalidPhoneNumber(extracted.contact_phone))
       ? extracted.contact_phone
       : (phone || null),
-    decision_maker: extracted.decision_maker || null,
-    seniority: extracted.seniority || null,
+    decision_maker: resolvedContactName && extracted.decision_maker && !/not disclosed|not stated/i.test(extracted.decision_maker) ? extracted.decision_maker : null,
+    seniority: resolvedContactName && extracted.seniority && !/not disclosed|not stated/i.test(extracted.seniority) ? extracted.seniority : null,
 
     // Category C: Sales Intelligence (ANALYSED FROM CALL)
     lead_temperature: extracted.lead_temperature || null,
@@ -464,24 +477,68 @@ export async function extractClientIntelForCall(callId) {
   let leadEmail = '';
   const executiveName = call.executive_name || '';
 
+  const phoneDigits = String(phone).replace(/\D/g, '').slice(-10);
+
+  // 1. Check Zoho Accounts by phone (last 10 digits)
+  if (phoneDigits && phoneDigits.length === 10) {
+    try {
+      const acc = get(
+        'SELECT * FROM zoho_accounts WHERE replace(replace(replace(phone, " ", ""), "-", ""), "+", "") LIKE ?',
+        [`%${phoneDigits}%`],
+      );
+      if (acc && acc.account_name && !isInvalidCompanyName(acc.account_name, executiveName)) {
+        companyName = acc.account_name;
+      }
+    } catch {}
+  }
+
+  // 2. Check Leads by lead_id or phone
+  let lead = null;
   if (call.lead_id) {
     const leadDetail = getLeadById(call.lead_id);
-    const lead = leadDetail?.lead || leadDetail;
-    if (lead) {
-      if (!companyName && lead.company && !isInvalidCompanyName(lead.company, executiveName)) {
-        companyName = lead.company;
+    lead = leadDetail?.lead || leadDetail;
+  }
+  if (!lead && phoneDigits && phoneDigits.length === 10) {
+    try {
+      lead = get(
+        'SELECT * FROM leads WHERE replace(replace(replace(client_phone, " ", ""), "-", ""), "+", "") LIKE ? LIMIT 1',
+        [`%${phoneDigits}%`],
+      );
+    } catch {}
+  }
+
+  if (lead) {
+    if (!companyName && lead.company && !isInvalidCompanyName(lead.company, executiveName)) {
+      companyName = lead.company;
+    }
+    if (!clientName || isInvalidPersonName(clientName, executiveName)) {
+      if (lead.client_name && !isInvalidPersonName(lead.client_name, executiveName)) {
+        clientName = lead.client_name;
       }
-      if (!clientName || clientName.startsWith('Prospect')) {
-        clientName = (lead.client_name && !lead.client_name.startsWith('Prospect')) ? lead.client_name : '';
-      }
-      if (lead.client_phone) phone = lead.client_phone;
-      if (lead.email) leadEmail = lead.email;
+    }
+    if (!phone && lead.client_phone) phone = lead.client_phone;
+    if (lead.email) leadEmail = lead.email;
+  }
+
+  // 3. Clean up clientName if invalid
+  if (isInvalidPersonName(clientName, executiveName)) {
+    clientName = '';
+  }
+
+  // 4. Resolve companyName
+  if (isInvalidCompanyName(companyName, executiveName)) {
+    companyName = '';
+  }
+
+  if (!companyName && clientName) {
+    if (/\b(ltd|limited|pvt|private|industries|polymers|plastics|packaging|corp|inc|llp|technologies|solutions|group|products|feeds|enterprises|pack|agro|foods|infra)\b/i.test(clientName)) {
+      companyName = clientName;
+      clientName = '';
     }
   }
 
-  // If clientName has company indicators or companyName is empty, resolve properly
-  if (!companyName && clientName && !isInvalidCompanyName(clientName, executiveName)) {
-    companyName = clientName;
+  if (isInvalidCompanyName(companyName, executiveName)) {
+    companyName = '';
   }
 
   return extractAndSaveClientIntel({
