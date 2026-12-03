@@ -19,6 +19,8 @@ import {
   listCalls,
   listCampaignFeed,
   listClientIntel,
+  countClientIntel,
+  ensureRealCallsHaveClientIntel,
   listExecutives,
   listKnowledgeDocs,
   listLeads,
@@ -40,7 +42,24 @@ import {
   getCallExtractionsByCallId,
   updateCallExtractionField,
   get,
+  hasAnalyzedClientIntel,
+  getClientTimelineData,
+  listFollowups,
+  updateFollowup,
+  addClientNote,
+  getClientNotes,
+  upsertFollowup,
+  saveWebEnrichmentForClientIntel,
+  getWebEnrichmentStats,
+  listUnenrichedNamedCompanies,
+  applyWebEnrichmentByCompanyName,
 } from './db.js';
+import {
+  enrichCompanyFromWeb,
+  startBulkWebEnrichment,
+  stopBulkWebEnrichment,
+  getBulkWebEnrichmentStatus,
+} from './services/serperEnricher.js';
 import { receiveManyreachWebhook } from './services/manyreachWebhook.js';
 import { syncManyreachEvents } from './jobs/manyreachSyncSkeleton.js';
 import { getZohoSettings } from './services/zohoBridge.js';
@@ -658,7 +677,7 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
 
   function formatIntelItem(item) {
     if (!item) return item;
-    let verifiedPhone = item.contact_phone;
+    let verifiedPhone = item.lead_client_phone || item.contact_phone;
     let lastInteraction = item.last_interaction;
     let companyName = item.company_name;
     let contactName = item.contact_name;
@@ -672,7 +691,7 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
       const call = getCallById(item.target_id);
       if (call) {
         if (call.client_phone && !verifiedPhone) verifiedPhone = call.client_phone;
-        if (call.created_at) {
+        if (call.created_at && !lastInteraction) {
           lastInteraction = `Call on ${new Date(call.created_at).toLocaleDateString('en-IN')}`;
         }
         if (!clientRequirement || clientRequirement === 'Not Disclosed') {
@@ -705,10 +724,10 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
         }
       }
     }
-    if (item.lead_id) {
+    if (item.lead_id && (!item.lead_client_phone || !companyName || isInvalidCompanyName(companyName))) {
       const leadDetail = getLeadById(item.lead_id);
       const lead = leadDetail?.lead || leadDetail;
-      if (lead?.client_phone) {
+      if (lead?.client_phone && !verifiedPhone) {
         verifiedPhone = lead.client_phone;
       }
       if ((!companyName || isInvalidCompanyName(companyName)) && lead?.company && !isInvalidCompanyName(lead.company)) {
@@ -719,7 +738,7 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
     const cleanContactPhone = isMockPhone(item.contact_phone) ? verifiedPhone : item.contact_phone;
 
     // STRICT ZERO-FAKE RULES:
-    // 1. If companyName is invalid, placeholder, starts with +, or contains 'Enterprise', set to NULL!
+    // 1. If companyName is invalid, placeholder, starts with +, or contains 'Enterprise', set to NULL
     if (!companyName || isInvalidCompanyName(companyName) || String(companyName).includes('Enterprise') || /^\+?\d[\d\s-]{6,16}$/.test(String(companyName).trim())) {
       companyName = null;
     }
@@ -738,27 +757,42 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
       if (contactDepartment && /not disclosed|not stated/i.test(contactDepartment)) contactDepartment = null;
     }
 
+    let parsedEpr = item.epr_profile || null;
+    if (!parsedEpr && item.epr_profile_json) {
+      try {
+        parsedEpr = JSON.parse(item.epr_profile_json);
+      } catch {
+        parsedEpr = null;
+      }
+    }
     return {
       ...item,
       company_name: companyName,
       contact_name: contactName,
-      seniority: seniority,
+      seniority,
       decision_maker: decisionMaker,
       contact_designation: contactDesignation,
       contact_department: contactDepartment,
       client_requirement: clientRequirement,
       last_interaction: lastInteraction || item.last_interaction || null,
+      website: item.website || item.company_website || null,
+      company_email: item.company_email || item.contact_email || null,
+      executive_name: item.executive_name || item.call_executive_name || null,
+      call_time: item.call_time || item.created_at || null,
       contact_phone: cleanContactPhone || null,
       company_phone: verifiedPhone || cleanContactPhone || null,
+      epr_profile: parsedEpr,
     };
   }
 
   app.get('/api/training/intel', (req, res) => {
-    const limit = Math.min(Number(req.query.limit || 250), 500);
+    const limit = Math.min(Math.max(Number(req.query.limit || 500), 1), 5000);
+    const offset = Math.max(Number(req.query.offset || 0), 0);
     const search = String(req.query.search || '').trim();
     const temperature = String(req.query.temperature || '').trim();
-    const list = listClientIntel({ limit, search, temperature }).map(formatIntelItem);
-    return res.json({ success: true, data: list });
+    const list = listClientIntel({ limit, offset, search, temperature }).map(formatIntelItem);
+    const total = countClientIntel({ search, temperature });
+    return res.json({ success: true, total, data: list });
   });
 
   app.get('/api/training/intel/target/:targetType/:targetId', (req, res) => {
@@ -771,8 +805,105 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
 
   app.post('/api/training/intel/extract/:callId', async (req, res) => {
     try {
-      const intel = await extractClientIntelForCall(req.params.callId);
+      const force = req.query.force === 'true';
+      const intel = await extractClientIntelForCall(req.params.callId, { force });
       return res.status(201).json({ success: true, data: intel });
+    } catch (err) {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  app.get('/api/training/intel/enrich-web/bulk/status', (_req, res) => {
+    return res.json({
+      success: true,
+      data: getBulkWebEnrichmentStatus(getWebEnrichmentStats()),
+    });
+  });
+
+  app.post('/api/training/intel/enrich-web/bulk/start', (req, res) => {
+    try {
+      const limit = Number(req.body?.limit || 50);
+      const status = startBulkWebEnrichment({
+        limit,
+        delayMs: 2200,
+        getTargetsFn: (n) => listUnenrichedNamedCompanies(n),
+        applyResultFn: (name, enriched) => applyWebEnrichmentByCompanyName(name, enriched),
+      });
+      return res.status(202).json({
+        success: true,
+        data: {
+          ...status,
+          stats: getWebEnrichmentStats(),
+        },
+      });
+    } catch (err) {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/training/intel/enrich-web/bulk/stop', (_req, res) => {
+    const status = stopBulkWebEnrichment();
+    return res.json({
+      success: true,
+      data: {
+        ...status,
+        stats: getWebEnrichmentStats(),
+      },
+    });
+  });
+
+  app.post('/api/training/intel/:id/enrich-web', async (req, res) => {
+    try {
+      const existing = getClientIntelById(req.params.id);
+      if (!existing) {
+        return res.status(404).json({ success: false, message: 'Client intel record not found' });
+      }
+      const force = req.query.force === 'true' || Boolean(req.body?.force);
+      const cacheWindowMs = 30 * 24 * 60 * 60 * 1000;
+      if (
+        !force &&
+        existing.web_enriched_at &&
+        existing.epr_profile_json &&
+        Date.now() - new Date(existing.web_enriched_at).getTime() < cacheWindowMs
+      ) {
+        return res.json({ success: true, cached: true, data: formatIntelItem(existing) });
+      }
+
+      const enriched = await enrichCompanyFromWeb({
+        companyName: existing.company_name || '',
+        phone: existing.contact_phone || '',
+      });
+      const updated = saveWebEnrichmentForClientIntel(existing.id, enriched);
+      return res.json({ success: true, cached: false, data: formatIntelItem(updated) });
+    } catch (err) {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/training/intel/lookup-web', async (req, res) => {
+    try {
+      const query = String(req.body?.query || req.body?.companyName || '').trim();
+      const phone = String(req.body?.phone || '').trim();
+      if (!query && !phone) {
+        return res.status(400).json({ success: false, message: 'Company name or phone number is required' });
+      }
+      const enriched = await enrichCompanyFromWeb({ companyName: query, phone });
+      const dossier = {
+        id: `web-${Date.now()}`,
+        company_name: enriched.company_name || query || phone,
+        website: enriched.website,
+        contact_email: enriched.company_email,
+        company_phone: enriched.company_phone || phone || null,
+        contact_phone: enriched.company_phone || phone || null,
+        location: enriched.location,
+        industry: enriched.industry,
+        lead_source: 'Web Enrichment (Serper + Website)',
+        epr_profile: enriched.epr_profile,
+        web_enriched_at: enriched.enriched_at,
+        website_pages_read: enriched.website_pages_read,
+        created_at: enriched.enriched_at,
+      };
+      return res.json({ success: true, data: dossier });
     } catch (err) {
       return res.status(400).json({ success: false, message: err.message });
     }
@@ -780,24 +911,69 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
 
   app.post('/api/training/intel/sync-calls', async (_req, res) => {
     try {
+      // 1. Pull real calls from Supabase first (if bridge is active)
       if (supabaseBridge?.backfillOlderCalls) {
-        try { await supabaseBridge.backfillOlderCalls(150); } catch {}
+        try {
+          const limit = Number(process.env.SUPABASE_SYNC_MAX_LIMIT || 5000);
+          await supabaseBridge.backfillOlderCalls(limit);
+          console.log(`[SyncCalls] Supabase backfill done (limit=${limit}).`);
+        } catch (bfErr) {
+          console.warn('[SyncCalls] Supabase backfill notice:', bfErr.message);
+        }
       }
+
       try {
         await syncZohoCalls({ maxPages: 5 });
       } catch (callSyncErr) {
         console.warn('[SyncCalls] Zoho calls sync notice:', callSyncErr.message);
       }
+
+      // Ensure every real call has a baseline chronological entry (zero fake data)
+      ensureRealCallsHaveClientIntel();
+
+      // 2. Get all calls now in local DB (already sorted newest-first)
       const allCalls = listCalls();
       const results = [];
-      const callsToProfile = allCalls.slice(0, 50);
-      for (const call of callsToProfile) {
+      let skippedMock = 0;
+      let skippedNoTranscript = 0;
+      let skippedAlreadyAnalyzed = 0;
+      const MAX_AI_PER_SYNC = 40;
+
+      // Mock seed call IDs to skip
+      const MOCK_ID_RE = /^call-(0[0-9]|10)$/;
+
+      for (const call of allCalls) {
+        if (results.length >= MAX_AI_PER_SYNC) break;
+
+        // Skip mock seed calls
+        if (MOCK_ID_RE.test(call.id)) {
+          skippedMock++;
+          continue;
+        }
+
+        // Skip calls without a usable transcript
+        const transcript = String(call.transcript || call.summary || '').trim();
+        if (
+          !transcript ||
+          transcript.length < 40 ||
+          transcript.toLowerCase() === 'transcript pending.' ||
+          transcript.toLowerCase() === 'no transcript available.'
+        ) {
+          skippedNoTranscript++;
+          continue;
+        }
+
+        // Skip calls already analyzed with AI (use cache)
+        if (hasAnalyzedClientIntel(call.id)) {
+          skippedAlreadyAnalyzed++;
+          continue;
+        }
         try {
           const intel = await extractClientIntelForCall(call.id);
           try {
             await extractAndSaveCallAnalysis({
               callId: call.id,
-              transcript: call.transcript || call.summary || '',
+              transcript,
               callDate: call.created_at,
               callerNumber: call.client_phone,
             });
@@ -807,7 +983,19 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
           console.warn(`[SyncCalls] Notice for call ${call.id}:`, callErr.message);
         }
       }
-      return res.status(200).json({ success: true, count: results.length, data: results });
+
+      console.log(
+        `[SyncCalls] Done. analyzed=${results.length}, skipped_mock=${skippedMock}, skipped_no_transcript=${skippedNoTranscript}, skipped_already_analyzed=${skippedAlreadyAnalyzed}`,
+      );
+
+      return res.status(200).json({
+        success: true,
+        count: results.length,
+        skipped_mock: skippedMock,
+        skipped_no_transcript: skippedNoTranscript,
+        skipped_already_analyzed: skippedAlreadyAnalyzed,
+        data: results,
+      });
     } catch (err) {
       return res.status(500).json({ success: false, message: err.message });
     }
@@ -1031,6 +1219,203 @@ export function createApp({ sendEvent = () => {}, supabaseBridge = null } = {}) 
 
   app.patch('/api/calls/:id/fields/:fieldName', patchCallFieldHandler);
   app.patch('/api/training/intel/calls/:id/fields/:fieldName', patchCallFieldHandler);
+
+  // ── Client Timeline, Followups & Change Log Endpoints ───────────────────────
+
+  app.get('/api/training/intel/:id/timeline', (req, res) => {
+    try {
+      const clientId = String(req.params.id || '').trim();
+      const sort = req.query.sort === 'asc' ? 'ASC' : 'DESC';
+      const data = getClientTimelineData(clientId, { sortOrder: sort });
+      return res.json({ success: true, data });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.get('/api/training/intel/upcoming-followups', (req, res) => {
+    try {
+      const assignedTo = req.query.assignedTo ? String(req.query.assignedTo).trim() : null;
+      const status = req.query.status ? String(req.query.status).trim() : null;
+      const allFollowups = listFollowups({ assignedTo, status });
+
+      const now = new Date();
+      const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      const todayEnd = todayStart + 24 * 60 * 60 * 1000 - 1;
+      const tomorrowEnd = todayEnd + 24 * 60 * 60 * 1000;
+      const weekEnd = todayStart + 7 * 24 * 60 * 60 * 1000;
+
+      const grouped = {
+        overdue: [],
+        today: [],
+        tomorrow: [],
+        this_week: [],
+        later: [],
+        unconfirmed: [],
+      };
+
+      for (const item of allFollowups) {
+        if (!item.due_at || item.date_confidence === 'unclear') {
+          grouped.unconfirmed.push(item);
+          continue;
+        }
+
+        const dueTime = new Date(item.due_at).getTime();
+        if (isNaN(dueTime)) {
+          grouped.unconfirmed.push(item);
+          continue;
+        }
+
+        if (item.status === 'pending' && dueTime < todayStart) {
+          grouped.overdue.push(item);
+        } else if (dueTime >= todayStart && dueTime <= todayEnd) {
+          grouped.today.push(item);
+        } else if (dueTime > todayEnd && dueTime <= tomorrowEnd) {
+          grouped.tomorrow.push(item);
+        } else if (dueTime > tomorrowEnd && dueTime <= weekEnd) {
+          grouped.this_week.push(item);
+        } else {
+          grouped.later.push(item);
+        }
+      }
+
+      // Sort each bucket deterministically by real dates
+      grouped.overdue.sort((a, b) => new Date(b.due_at).getTime() - new Date(a.due_at).getTime());
+      grouped.today.sort((a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime());
+      grouped.tomorrow.sort((a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime());
+      grouped.this_week.sort((a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime());
+      grouped.later.sort((a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime());
+      grouped.unconfirmed.sort(
+        (a, b) =>
+          new Date(b.call_time || b.created_at).getTime() -
+          new Date(a.call_time || a.created_at).getTime(),
+      );
+
+      return res.json({
+        success: true,
+        data: {
+          grouped,
+          counts: {
+            overdue: grouped.overdue.length,
+            today: grouped.today.length,
+            tomorrow: grouped.tomorrow.length,
+            this_week: grouped.this_week.length,
+            later: grouped.later.length,
+            unconfirmed: grouped.unconfirmed.length,
+            total: allFollowups.length,
+          },
+          all: allFollowups,
+        },
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.patch('/api/training/intel/followups/:id', (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const updated = updateFollowup(id, req.body || {});
+      if (!updated) {
+        return res.status(404).json({ success: false, message: 'Follow-up not found' });
+      }
+      return res.json({ success: true, data: updated });
+    } catch (err) {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/training/intel/:id/notes', (req, res) => {
+    try {
+      const clientId = String(req.params.id || '').trim();
+      const note = String(req.body?.note || '').trim();
+      const author = String(req.body?.author || 'BD Executive').trim();
+      if (!note) {
+        return res.status(400).json({ success: false, message: 'Note text is required' });
+      }
+      const saved = addClientNote({ clientId, note, author });
+      return res.status(201).json({ success: true, data: saved });
+    } catch (err) {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  app.get('/api/training/intel/calendar-summary', (_req, res) => {
+    try {
+      const allCalls = listCalls();
+      const allFollowups = listFollowups();
+      
+      const daysMap = {};
+
+      for (const c of allCalls) {
+        if (!c.created_at) continue;
+        const dateKey = c.created_at.slice(0, 10);
+        if (!daysMap[dateKey]) daysMap[dateKey] = { calls: 0, followups: 0 };
+        daysMap[dateKey].calls += 1;
+      }
+
+      for (const f of allFollowups) {
+        if (!f.due_at) continue;
+        const dateKey = f.due_at.slice(0, 10);
+        if (!daysMap[dateKey]) daysMap[dateKey] = { calls: 0, followups: 0 };
+        daysMap[dateKey].followups += 1;
+      }
+
+      return res.json({ success: true, data: daysMap });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.get('/api/training/intel/export-csv', (req, res) => {
+    try {
+      const type = req.query.type || 'timeline';
+      const allFollowups = listFollowups();
+      const allCalls = listCalls();
+
+      let csv = '';
+      if (type === 'followups') {
+        csv = 'ID,Company,Contact,Phone,Action,Due At,Confidence,Status,Assigned To,Original Quote\n';
+        for (const f of allFollowups) {
+          const row = [
+            f.id,
+            `"${(f.company_name || '').replace(/"/g, '""')}"`,
+            `"${(f.contact_name || '').replace(/"/g, '""')}"`,
+            f.contact_phone || '',
+            `"${(f.action || '').replace(/"/g, '""')}"`,
+            f.due_at || 'Not confirmed',
+            f.date_confidence,
+            f.status,
+            `"${(f.assigned_to || '').replace(/"/g, '""')}"`,
+            `"${(f.original_quote || '').replace(/"/g, '""')}"`,
+          ];
+          csv += row.join(',') + '\n';
+        }
+      } else {
+        csv = 'Call ID,Date,Executive,Client,Phone,Duration (s),Sentiment,Summary,Next Action\n';
+        for (const c of allCalls) {
+          const row = [
+            c.id,
+            c.created_at || '',
+            `"${(c.executive_name || '').replace(/"/g, '""')}"`,
+            `"${(c.client_name || c.company || '').replace(/"/g, '""')}"`,
+            c.client_phone || '',
+            c.duration_seconds || 0,
+            c.sentiment || '',
+            `"${(c.summary || '').replace(/"/g, '""')}"`,
+            `"${(c.next_action || c.promise || '').replace(/"/g, '""')}"`,
+          ];
+          csv += row.join(',') + '\n';
+        }
+      }
+
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', `attachment; filename="client_intel_${type}_export.csv"`);
+      return res.send(csv);
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  });
 
   return app;
 }

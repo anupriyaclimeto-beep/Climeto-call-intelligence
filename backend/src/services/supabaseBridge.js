@@ -40,7 +40,7 @@ function nextActionFromRow(row) {
         })
         .filter(Boolean);
 
-      if (tasks.length) return tasks.slice(0, 2).join(' | ');
+      if (tasks.length) return tasks.join(' | ');
     }
 
     return toText(raw, 'Follow up on completed call');
@@ -68,7 +68,7 @@ function mapSupabaseRowToWorkspaceCall(row) {
   };
 }
 
-export function createSupabaseBridge({ upsertCall, notifyNewCall, syncCallingUsers } = {}) {
+export function createSupabaseBridge({ upsertCall, notifyNewCall, syncCallingUsers, onBatchComplete } = {}) {
   const enabled = process.env.SUPABASE_BRIDGE_ENABLED === 'true';
   const connectionString =
     process.env.SUPABASE_BRIDGE_DATABASE_URL || process.env.DATABASE_URL || '';
@@ -119,14 +119,14 @@ export function createSupabaseBridge({ upsertCall, notifyNewCall, syncCallingUse
   let polling = false;
   let realtimeChannel = null;
 
-  async function syncRow(row, { notifyIfNew = false } = {}) {
+  async function syncRow(row, { notifyIfNew = false, skipPersist = false } = {}) {
     const signature = `${row.id}:${row.updated_at || row.created_at}:${row.summary || ''}:${row.transcript || ''}`;
     const isNew = !seenCalls.has(row.id);
     const hasChanged = seenCalls.get(row.id) !== signature;
 
     if (!hasChanged) return null;
 
-    const call = await upsertCall?.(mapSupabaseRowToWorkspaceCall(row));
+    const call = await upsertCall?.(mapSupabaseRowToWorkspaceCall(row), { skipPersist });
     seenCalls.set(row.id, signature);
 
     if (bootstrapped && notifyIfNew && isNew && call) {
@@ -137,29 +137,38 @@ export function createSupabaseBridge({ upsertCall, notifyNewCall, syncCallingUse
   }
 
   async function fetchCompletedCalls(fetchLimit) {
-    const safeLimit = Math.min(Math.max(Number(fetchLimit || pollLimit), 1), 1000);
-    const { rows } = await pool.query(
-      `SELECT
-        id,
-        executive_id,
-        device_id,
-        employee_name,
-        client_name,
-        client_phone,
-        duration_seconds,
-        status,
-        summary,
-        transcript,
-        action_items,
-        created_at,
-        updated_at
-       FROM calls
-       WHERE status = 'completed'
-       ORDER BY created_at DESC
-       LIMIT $1`,
-      [safeLimit],
-    );
-    return rows;
+    const totalWanted = Math.min(Math.max(Number(fetchLimit || pollLimit), 1), 10000);
+    const pageSize = 500;
+    const allRows = [];
+
+    for (let offset = 0; offset < totalWanted; offset += pageSize) {
+      const batchLimit = Math.min(pageSize, totalWanted - offset);
+      const { rows } = await pool.query(
+        `SELECT
+          id,
+          executive_id,
+          device_id,
+          employee_name,
+          client_name,
+          client_phone,
+          duration_seconds,
+          status,
+          summary,
+          transcript,
+          action_items,
+          created_at,
+          updated_at
+         FROM calls
+         WHERE status = 'completed'
+         ORDER BY created_at DESC
+         LIMIT $1 OFFSET $2`,
+        [batchLimit, offset],
+      );
+      allRows.push(...rows);
+      if (rows.length < batchLimit) break;
+    }
+
+    return allRows;
   }
 
   async function pollOnce() {
@@ -178,8 +187,12 @@ export function createSupabaseBridge({ upsertCall, notifyNewCall, syncCallingUse
         (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime(),
       );
 
+      const useBatchPersist = !bootstrapped && orderedRows.length > 5;
       for (const row of orderedRows) {
-        await syncRow(row, { notifyIfNew: true });
+        await syncRow(row, { notifyIfNew: true, skipPersist: useBatchPersist });
+      }
+      if (useBatchPersist) {
+        onBatchComplete?.();
       }
 
       if (!bootstrapped) {
@@ -194,7 +207,7 @@ export function createSupabaseBridge({ upsertCall, notifyNewCall, syncCallingUse
     }
   }
 
-  async function backfillOlderCalls(fetchLimit = bootstrapLimit) {
+  async function backfillOlderCalls(fetchLimit = 5000) {
     try {
       const rows = await fetchCompletedCalls(fetchLimit);
       const orderedRows = [...rows].sort(
@@ -202,8 +215,11 @@ export function createSupabaseBridge({ upsertCall, notifyNewCall, syncCallingUse
       );
       let synced = 0;
       for (const row of orderedRows) {
-        const res = await syncRow(row, { notifyIfNew: false });
+        const res = await syncRow(row, { notifyIfNew: false, skipPersist: true });
         if (res) synced += 1;
+      }
+      if (synced > 0) {
+        onBatchComplete?.();
       }
       return { enabled: true, fetched: rows.length, synced };
     } catch (error) {

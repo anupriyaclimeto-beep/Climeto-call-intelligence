@@ -1,46 +1,42 @@
-import { enrichCompanyProfile } from './companyIntelEnricher.js';
-import { getCallById, getLeadById, upsertClientIntel, get, all } from '../db.js';
+/**
+ * Client Intel Extractor
+ *
+ * STRICT RULES:
+ * - Zero mock/fake/guessed data. If a field was not explicitly stated in the call, it stays null.
+ * - AI extracts ONLY what was verbatim spoken in the transcript.
+ * - Already-analyzed calls are SKIPPED (cache via hasAnalyzedClientIntel).
+ * - Phone matching uses last-10-digit normalization.
+ * - No heuristic keyword guessing. Heuristic fallback is removed.
+ *
+ * API Response shape is UNCHANGED — UI needs zero changes.
+ */
+
+import {
+  upsertClientIntel,
+  getCallById,
+  getLeadById,
+  get,
+  hasAnalyzedClientIntel,
+  normalizePhoneLast10,
+  findLeadByPhone,
+  getClientIntelByTarget,
+  upsertFollowup,
+  logFieldChange,
+} from '../db.js';
+import { parseFollowupDate, isValidFollowupAction } from './dateParser.js';
+
+// ─── Gemini Config ───────────────────────────────────────────────────────────
 
 function getGeminiConfig() {
   const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
-  const model = String(process.env.GEMINI_MODEL || 'gemini-flash-lite-latest').trim();
+  const model = String(process.env.GEMINI_MODEL || 'gemini-2.0-flash').trim();
   const useLiveAi = Boolean(apiKey) && process.env.NODE_ENV !== 'test';
   return { apiKey, model, useLiveAi };
 }
 
-function extractJsonFromText(text = '') {
-  const cleaned = String(text)
-    .replace(/^```json\s*/i, '')
-    .replace(/^```\s*/i, '')
-    .replace(/```\s*$/i, '')
-    .trim();
-  return JSON.parse(cleaned);
-}
+// ─── Phone Normalization Helpers ─────────────────────────────────────────────
 
-const CONVERSATIONAL_STOPWORDS = new Set([
-  'theek', 'theek hai', 'thik', 'thik hai', 'haan', 'ha', 'hanji', 'haanji',
-  'achha', 'accha', 'acha', 'achhaji', 'acchaji', 'sahi', 'sahi hai',
-  'abhi', 'abhi nahi', 'baad', 'baad mein', 'baad me', 'nahi', 'nahin',
-  'namaste', 'hello', 'hi', 'hey', 'good morning', 'good afternoon', 'good evening',
-  'sir', 'madam', 'maam', 'mam', 'bhai', 'bhaiya', 'ji', 'boss',
-  'quote', 'quotation', 'rate', 'price', 'pricing', 'details', 'pehle', 'kal',
-  'yes', 'no', 'okay', 'ok', 'sure', 'fine', 'thanks', 'thank you', 'please',
-  'hum', 'humein', 'aap', 'aapko', 'mera', 'meri', 'kuch', 'kaun', 'kya',
-  'suniyen', 'boliye', 'bataiye', 'dekh', 'dekhta', 'dekhunga', 'bhej', 'bhejo',
-  'employee', 'client', 'prospect', 'lead', 'unknown', 'new prospect', 'caller',
-  'requirement', 'support', 'filing', 'credit', 'credits', 'waste', 'plastic',
-  'this', 'that', 'here', 'there', 'call', 'caller', 'response', 'outgoing', 'incoming',
-]);
-
-export function isPhoneInTranscript(candidatePhone = '', transcript = '') {
-  if (!candidatePhone || !transcript) return false;
-  const digits = String(candidatePhone).replace(/\D/g, '');
-  if (digits.length < 7) return false;
-  const cleanTranscript = String(transcript).replace(/\D/g, '');
-  return cleanTranscript.includes(digits.slice(-7));
-}
-
-export function isInvalidPhoneNumber(phone = '', verifiedPhone = '') {
+export function isInvalidPhoneNumber(phone = '') {
   if (!phone || typeof phone !== 'string') return true;
   const digits = phone.replace(/\D/g, '');
   if (digits.length < 10) return true;
@@ -53,7 +49,6 @@ export function isInvalidPersonName(name = '', execName = '') {
   if (!name || typeof name !== 'string') return true;
   const clean = name.trim().toLowerCase().replace(/[.,\/#!$%\^&\*;:{}=\-_`~()]/g, '');
   if (!clean || clean.length < 2) return true;
-
   // Placeholder / dummy patterns from Zoho or test data
   if (/\b(fn\s*ln|na\s*na|prospect.*|\+?\d+)\b/i.test(name.trim())) return true;
   if (/^(fn\s*ln|na\s*na|na|null|undefined|not disclosed|not stated|none)$/i.test(clean)) return true;
@@ -61,55 +56,16 @@ export function isInvalidPersonName(name = '', execName = '') {
 
   // Digits indicate phone numbers or auto-generated prospect IDs (e.g. 'Prospect 8826893333')
   if (/\d/.test(name)) return true;
-
-  // Generic caller / system labels
-  if (/\b(prospect|client|lead|caller|unknown|new prospect|customer|user|call)\b/i.test(name)) {
-    return true;
-  }
-
-  if (CONVERSATIONAL_STOPWORDS.has(clean)) return true;
-
-  // Multi-word phrase containing primary conversational filler
-  const words = clean.split(/\s+/);
-  if (
-    words.length <= 2 &&
-    words.some((w) =>
-      ['theek', 'haan', 'ha', 'accha', 'abhi', 'baad', 'nahi', 'sir', 'quote', 'kal', 'this', 'that', 'client', 'here'].includes(w)
-    )
-  ) {
-    return true;
-  }
-
-  // Any company suffix or company terms in person name
+  if (/\b(prospect|client|lead|caller|unknown|new prospect|customer|user|call)\b/i.test(name)) return true;
   if (
     /\b(ltd|limited|pvt|private|industries|polymers|plastics|packaging|corp|inc|llp|technologies|solutions|group|products)\b/i.test(
-      name
+      name,
     )
-  ) {
-    return true;
-  }
-
-  // Common Hindi dialogue / conversational patterns
-  if (
-    clean.includes('bol raha') ||
-    clean.includes('baat kar') ||
-    clean.includes('theek hai') ||
-    clean.includes('baad mein') ||
-    clean.includes('dekh lunga') ||
-    clean.includes('bhej do') ||
-    clean.includes('abhi nahi')
-  ) {
-    return true;
-  }
-
-  // Must not be our own BD executive's name
+  ) return true;
   if (execName) {
     const execParts = execName.toLowerCase().split(/\s+/);
-    if (execParts.some((p) => p.length > 2 && clean.includes(p))) {
-      return true;
-    }
+    if (execParts.some((p) => p.length > 2 && clean.includes(p))) return true;
   }
-
   return false;
 }
 
@@ -135,157 +91,253 @@ export function isInvalidCompanyName(name = '', execName = '') {
   return false;
 }
 
-/**
- * Heuristic fallback NLP extractor for calls when Gemini is offline or in test mode.
- * Strictly avoids hallucinating fake data — if a field was not mentioned in the call,
- * it marks it 'Not Disclosed' or 'Not Scheduled' rather than generating fictional values.
- */
-function extractFromTranscriptHeuristic({
-  transcript = '',
-  clientName = '',
-  companyName = '',
-  phone = '',
-  executiveName = '',
-  channelSummary = '',
-  callDate = '',
-  promise = '',
-  nextAction = '',
-  leadEmail = '',
-}) {
-  const text = `${transcript} ${channelSummary}`.toLowerCase();
+export function isPhoneInTranscript(candidatePhone = '', transcript = '') {
+  if (!candidatePhone || !transcript) return false;
+  const digits = String(candidatePhone).replace(/\D/g, '');
+  if (digits.length < 7) return false;
+  const cleanTranscript = String(transcript).replace(/\D/g, '');
+  return cleanTranscript.includes(digits.slice(-7));
+}
 
-  // 1. Company Name detection - Client Company MUST NOT be Climeto or the BD executive
-  let detectedCompany = companyName || '';
-  if (isInvalidCompanyName(detectedCompany, executiveName)) {
-    detectedCompany = '';
+// ─── Transcript Usability Check ──────────────────────────────────────────────
+
+const PLACEHOLDER_TRANSCRIPTS = new Set([
+  'transcript pending.',
+  'transcript pending',
+  'no transcript available.',
+  'no transcript available',
+]);
+
+function isUsableTranscript(transcript = '') {
+  const t = String(transcript || '').trim();
+  if (!t || t.length < 40) return false;
+  if (PLACEHOLDER_TRANSCRIPTS.has(t.toLowerCase())) return false;
+  return true;
+}
+
+// ─── Gemini Strict AI Extraction ─────────────────────────────────────────────
+
+const SYSTEM_PROMPT = `You are a sales call analyst for an Indian B2B company (Climeto) that sells EPR compliance and plastic waste management services.
+
+The call transcript may be in Hindi, English, or Hinglish (Hindi+English mix).
+
+STRICT RULES:
+1. Extract ONLY information explicitly stated in the transcript. Never infer, guess, or assume.
+2. If a field is not mentioned, return null for that field.
+3. The sales executive calling IS a Climeto employee - do NOT output Climeto or the executive as the client company or contact.
+4. The CLIENT is the person/company being called (the prospect). Focus on extracting their details.
+5. Do not hallucinate company names, designations, or requirements.
+6. Return strictly valid JSON only. No markdown, no code blocks, no extra text.`;
+
+const USER_PROMPT_TEMPLATE = (executiveName, companyHint, transcript) =>
+  `CALL METADATA:
+BD Executive (Climeto employee, NOT the client): ${executiveName || 'Climeto BD Executive'}
+Known client company (from CRM, may be incomplete): ${companyHint || 'Unknown'}
+
+CALL TRANSCRIPT:
+${transcript}
+
+Extract the following fields about the PROSPECT CLIENT only. Return strict JSON:
+{
+  "company_name": "Exact prospect client company name as spoken, or null",
+  "contact_person_name": "Full name of the client contact person as spoken, or null",
+  "designation": "Their job title/role as spoken (e.g. Procurement Manager, Owner, Director), or null",
+  "department": "Their department as spoken (e.g. Procurement, EHS, Operations), or null",
+  "decision_authority": "decision_maker or influencer or gatekeeper or null — only if explicitly indicated",
+  "client_requirement": "Exact EPR/waste/compliance requirement discussed, verbatim or close paraphrase, or null",
+  "main_problem": "Their primary pain point or challenge as stated in the call, or null",
+  "budget": "Budget figure or range if mentioned, or null",
+  "current_vendor": "Name of current vendor/PRO they work with if mentioned, or null",
+  "next_followup": "Specific callback date/time agreed upon if mentioned, or null",
+  "lead_temperature": "hot or warm or cold — based only on explicit intent signals in the call, or null",
+  "call_summary": "1-2 sentence factual summary of what was discussed, or null",
+  "followup": {
+    "action": "Specific agreed next action or callback (e.g. 'Quotation bhejna on WhatsApp', 'Proposal review call'), or null",
+    "timing_phrase": "Exact verbatim words spoken for date or time (e.g. 'kal shaam 5 baje', 'next Monday', '15 tarikh', 'baad me'), or null",
+    "evidence_quote": "Exact transcript sentence where this next step or callback was agreed, or null"
   }
+}`;
 
-  if (!detectedCompany) {
-    const compMatch = transcript.match(/(?:from|client|firm|industries|private limited|ltd|polymers|plastics|foods)\s+([A-Z][a-zA-Z0-9\s&]+(?:Pvt|Ltd|Limited|Industries|Packaging|Polymers|Plastics)?)/i);
-    if (compMatch && compMatch[1] && !isInvalidCompanyName(compMatch[1], executiveName)) {
-      detectedCompany = compMatch[1].trim();
-    } else if (clientName && !isInvalidCompanyName(clientName, executiveName)) {
-      detectedCompany = clientName;
-    } else {
-      detectedCompany = phone ? `Client (${phone})` : 'Prospective Client';
+async function runGeminiExtraction({ executiveName, companyHint, transcript, model, apiKey }) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+  let attempts = 0;
+  let lastError = null;
+
+  while (attempts < 2) {
+    attempts++;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25000);
+
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: USER_PROMPT_TEMPLATE(executiveName, companyHint, transcript) }],
+            },
+          ],
+          generationConfig: {
+            temperature: 0,
+            responseMimeType: 'application/json',
+          },
+        }),
+      });
+
+      clearTimeout(timer);
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => res.statusText);
+        throw new Error(`Gemini HTTP ${res.status}: ${errText}`);
+      }
+
+      const payload = await res.json();
+      const rawText = payload?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+      const cleaned = rawText
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim();
+
+      return JSON.parse(cleaned);
+    } catch (err) {
+      clearTimeout(timer);
+      lastError = err;
+      if (attempts < 2) {
+        await new Promise((r) => setTimeout(r, 1200));
+      }
     }
   }
 
-  // 2. Contact Details - Client Contact Person (NOT our BD executive)
-  let detectedName = '';
-  if (clientName && !isInvalidPersonName(clientName, executiveName) && clientName !== detectedCompany) {
-    detectedName = clientName;
-  } else {
-    // Match only real introduction phrases or honorifics (NEVER plain dialog turns like 'Client: Theek hai')
-    const nameMatch = transcript.match(
-      /(?:(?:i am|my name is|mera naam|myself|here)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)|(?:mr\.?|shri|smt\.?|dr\.?)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?))/i
+  throw new Error(`Gemini extraction failed after 2 attempts: ${lastError?.message || 'unknown'}`);
+}
+
+// ─── Normalize AI JSON → DB-safe fields ──────────────────────────────────────
+
+function cleanStr(val, ...rejectValues) {
+  if (val == null) return null;
+  const s = String(val).trim();
+  if (!s || s === 'null' || s === 'undefined') return null;
+  const lower = s.toLowerCase();
+  for (const r of rejectValues) {
+    if (lower === r.toLowerCase()) return null;
+  }
+  return s;
+}
+
+function normalizeAiResult(ai = {}, { executiveName = '', companyHint = '', phone = '' } = {}) {
+  const companyName =
+    cleanStr(ai.company_name, 'unknown', 'not mentioned', 'not stated', 'not available', 'null') ||
+    (companyHint && !isInvalidCompanyName(companyHint, executiveName) ? companyHint : null);
+
+  const contactName = (() => {
+    const raw = cleanStr(
+      ai.contact_person_name,
+      'unknown',
+      'not mentioned',
+      'not stated',
+      'not available',
+      'null',
     );
-    const candidate = nameMatch ? (nameMatch[1] || nameMatch[2]) : null;
-    if (candidate && !isInvalidPersonName(candidate, executiveName)) {
-      detectedName = candidate.trim();
-    } else {
-      detectedName = 'Not Mentioned in Call';
-    }
+    if (!raw) return null;
+    if (isInvalidPersonName(raw, executiveName)) return null;
+    if (companyName && raw.toLowerCase() === companyName.toLowerCase()) return null;
+    return raw;
+  })();
+
+  const designation = cleanStr(ai.designation, 'unknown', 'not mentioned', 'not stated', 'not available', 'null');
+  const department = cleanStr(ai.department, 'unknown', 'not mentioned', 'not stated', 'not available', 'null');
+
+  let decisionAuthority = cleanStr(ai.decision_authority, 'unknown', 'null');
+  if (decisionAuthority) {
+    const lower = decisionAuthority.toLowerCase();
+    if (lower.includes('decision')) decisionAuthority = 'decision_maker';
+    else if (lower.includes('influencer')) decisionAuthority = 'influencer';
+    else if (lower.includes('gatekeeper')) decisionAuthority = 'gatekeeper';
+    else decisionAuthority = null;
   }
 
-  // Designation & Department (Strictly null if not explicitly mentioned)
-  let designation = null;
-  let department = null;
-  let seniority = null;
-  let decisionMaker = null;
+  const clientRequirement = cleanStr(
+    ai.client_requirement,
+    'not mentioned',
+    'not stated',
+    'not available',
+    'null',
+    'not disclosed',
+  );
+  const mainProblem = cleanStr(
+    ai.main_problem,
+    'not mentioned',
+    'not stated',
+    'not available',
+    'null',
+    'not disclosed',
+  );
+  const budget = cleanStr(ai.budget, 'not mentioned', 'not stated', 'not available', 'null', 'not disclosed');
+  const currentVendor = cleanStr(
+    ai.current_vendor,
+    'not mentioned',
+    'not stated',
+    'not available',
+    'null',
+    'not disclosed',
+  );
+  const nextFollowup = cleanStr(
+    ai.next_followup,
+    'not mentioned',
+    'not stated',
+    'not available',
+    'null',
+    'not scheduled',
+  );
 
-  if (text.includes('director') || text.includes('owner') || text.includes('founder') || text.includes('partner') || text.includes('malik')) {
-    designation = 'Managing Director / Owner';
-    department = 'Executive Management';
-    seniority = 'CXO / Owner';
-    decisionMaker = 'Decision Maker';
-  } else if (text.includes('purchase') || text.includes('procurement') || text.includes('sourcing') || text.includes('kharidari')) {
-    designation = 'Procurement Manager';
-    department = 'Procurement';
-    seniority = 'Manager';
-    decisionMaker = 'Influencer';
-  } else if (text.includes('compliance') || text.includes('ehs') || text.includes('esg') || text.includes('environment')) {
-    designation = 'EHS & Compliance Officer';
-    department = 'EHS / Compliance';
-    seniority = 'Lead';
-    decisionMaker = 'Influencer';
-  } else if (text.includes('plant') || text.includes('factory') || text.includes('operations')) {
-    designation = 'Plant Operations Head';
-    department = 'Plant Operations';
-    seniority = 'Director / Head';
-    decisionMaker = 'Decision Maker';
+  let leadTemperature = cleanStr(ai.lead_temperature, 'null');
+  if (leadTemperature) {
+    const lower = leadTemperature.toLowerCase();
+    if (lower === 'hot') leadTemperature = 'Hot';
+    else if (lower === 'warm') leadTemperature = 'Warm';
+    else if (lower === 'cold') leadTemperature = 'Cold';
+    else leadTemperature = null;
   }
 
-  // 3. Sales Intelligence (Strictly null if not stated)
-  let leadTemperature = null;
-  if (text.includes('interested') || text.includes('quote bhej') || text.includes('quotation bhej') || text.includes('meeting') || text.includes('urgent') || text.includes('target pending') || text.includes('kal dekh')) {
-    leadTemperature = 'Hot';
-  } else if (text.includes('time nahi') || text.includes('not interested') || text.includes('zarurat nahi') || text.includes('cut call') || text.includes('wrong number')) {
-    leadTemperature = 'Cold';
-  }
+  const callSummary = cleanStr(ai.call_summary, 'null');
 
-  let clientRequirement = null;
-  if (text.includes('battery')) clientRequirement = 'Battery Waste EPR Compliance';
-  else if (text.includes('e-waste') || text.includes('electronic')) clientRequirement = 'E-Waste EPR Authorization';
-  else if (text.includes('category 1') || text.includes('category i') || text.includes('rigid')) clientRequirement = 'Rigid Plastic (Cat I) EPR Credits';
-  else if (text.includes('flexible') || text.includes('category 2') || text.includes('category ii')) clientRequirement = 'Flexible Plastic (Cat II) Recycling Credits';
-  else if (text.includes('tyre')) clientRequirement = 'Tyre Waste EPR Compliance';
-  else if (text.includes('oil')) clientRequirement = 'Used Oil EPR Compliance';
-  else if (text.includes('epr') || text.includes('cpcb') || text.includes('credit') || text.includes('waste')) clientRequirement = 'EPR Plastic Waste Management & CPCB Compliance';
-
-  let currentVendor = null;
-  const vendorMatch = transcript.match(/(?:already|current vendor|working with|se le rahe hain)\s+([A-Za-z0-9\s]+?)(?:\s+se|\s+ke|\.|\,)/i);
-  if (vendorMatch && vendorMatch[1] && vendorMatch[1].length < 30) {
-    currentVendor = vendorMatch[1].trim();
-  }
-
-  let mainProblem = null;
-  if (text.includes('rate') || text.includes('price') || text.includes('costly') || text.includes('expensive') || text.includes('mehenga')) {
-    mainProblem = 'High credit rate & pricing discrepancy in existing PRO vendor';
-  } else if (text.includes('notice') || text.includes('penalty') || text.includes('deadline')) {
-    mainProblem = 'Upcoming CPCB portal annual filing deadline & penalty risk';
-  } else if (text.includes('delay') || text.includes('certificate')) {
-    mainProblem = 'Delays in getting recycling certificates from local recycler';
-  } else if (text.includes('quotation') || text.includes('quote') || text.includes('details bhej')) {
-    mainProblem = 'Reviewing EPR credit pricing & compliance certification process';
-  }
-
-  let nextFollowup = null;
-  const followMatch = transcript.match(/(?:call\s+(?:on|at|tomorrow|kal)|kal|tomorrow|tuesday|wednesday|monday|thursday|friday|saturday)\s*([0-9]{1,2}(?::[0-9]{2})?\s*(?:am|pm)?)/i);
-  if (followMatch) {
-    nextFollowup = followMatch[0].trim();
-  } else if (promise && promise !== 'No firm promise' && promise !== 'Pending follow-up') {
-    nextFollowup = promise;
-  } else if (nextAction && nextAction !== 'Review completed call and plan follow-up.') {
-    nextFollowup = nextAction;
-  }
-
-  const emailMatch = transcript.match(/\b([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b/i);
-  const detectedEmail = emailMatch ? emailMatch[1] : null;
+  const followupAction = cleanStr(ai.followup?.action, 'null', 'not mentioned', 'none');
+  const followupTiming = cleanStr(ai.followup?.timing_phrase, 'null', 'not mentioned', 'none') || nextFollowup;
+  const followupQuote = cleanStr(ai.followup?.evidence_quote, 'null', 'none');
 
   return {
-    detectedCompany,
-    contact_name: detectedName !== 'Not Mentioned in Call' ? detectedName : null,
-    contact_email: detectedEmail,
-    contact_designation: designation,
-    contact_department: department,
-    contact_phone: phone || null,
-    decision_maker: decisionMaker,
-    seniority,
-    lead_temperature: leadTemperature,
-    lead_source: 'Calling',
-    client_requirement: clientRequirement,
-    current_vendor: currentVendor,
-    main_problem: mainProblem,
-    budget: null,
-    last_interaction: callDate ? `Call on ${new Date(callDate).toLocaleDateString('en-IN')}` : null,
-    next_followup: nextFollowup,
+    companyName,
+    contactName,
+    designation,
+    department,
+    decisionAuthority,
+    clientRequirement,
+    mainProblem,
+    budget,
+    currentVendor,
+    nextFollowup,
+    leadTemperature,
+    callSummary,
+    followupAction,
+    followupTiming,
+    followupQuote,
   };
 }
 
+// ─── Main Extraction + Save ───────────────────────────────────────────────────
+
 /**
- * Extracts 360-degree client profiling data from a call transcript
- * and enriches it with verified MCA corporate data (Category A).
+ * Extract client intel from a call and save to DB.
+ * Returns the saved DB row (same shape as before — UI unchanged).
+ *
+ * @param {object} opts
+ * @param {boolean} [opts.force=false] - Re-analyze even if already cached
  */
 export async function extractAndSaveClientIntel({
   targetType = 'call',
@@ -301,179 +353,247 @@ export async function extractAndSaveClientIntel({
   promise = '',
   nextAction = '',
   leadEmail = '',
+  force = false,
 } = {}) {
   if (!targetId) throw new Error('targetId is required for client intel extraction');
 
   const { apiKey, model, useLiveAi } = getGeminiConfig();
-  let extracted = null;
+  const resolvedCallId = callId || (targetType === 'call' ? targetId : null);
 
-  if (useLiveAi && transcript) {
-    const systemPrompt = `You are an elite B2B Sales Intelligence Analyst for Climeto EPR solutions in India.
-Analyze the following BD call transcript strictly. Extract the exact contact details and sales intelligence for the PROSPECT CLIENT whom our sales executive called.
-IMPORTANT STRICT ZERO-HALLUCINATION RULES:
-1. Our sales executive (${executiveName || 'Climeto BD'}) is NOT the client! Do NOT output our employee or Climeto as the client company or contact.
-2. If no specific person spoke in the call (or if the call was unattended, DNP, busy, cut, or no-response), set contact_name, contact_email, contact_designation, contact_department, seniority, and decision_maker to NULL. DO NOT GUESS "Manager", "Influencer", or any role!
-3. If no company name was stated or verified, set company_name to NULL. DO NOT invent names like "Enterprise", "Client", or use phone numbers.
-4. If a field was not explicitly stated in the call transcript, return null. ZERO GUESSING. ZERO HALLUCINATION.
+  // ── Skip if already analyzed (cache) ───────────────────────────────────────
+  const existingRecord = getClientIntelByTarget(targetType, targetId);
+  if (!force && resolvedCallId && hasAnalyzedClientIntel(resolvedCallId)) {
+    return existingRecord;
+  }
 
-Return ONLY valid JSON matching this schema:
-{
-  "company_name": "Exact prospect client company name mentioned or null",
-  "company_website": "Domain if mentioned or null",
-  "location_hint": "City/state if mentioned or null",
-  "contact_name": "Full name of prospect client or null",
-  "contact_email": "Business email if mentioned or null",
-  "contact_designation": "Role if mentioned or null",
-  "contact_department": "Department if mentioned or null",
-  "contact_phone": "Phone if stated or null",
-  "decision_maker": "Decision Maker | Influencer | Gatekeeper or null",
-  "seniority": "CXO | Director | Manager | Executive or null",
-  "lead_temperature": "Hot | Warm | Cold or null",
-  "lead_source": "Calling",
-  "client_requirement": "Exact EPR waste or packaging requirement discussed or null",
-  "current_vendor": "Current PRO vendor if named, else null",
-  "main_problem": "Primary pain point or challenge discussed, else null",
-  "budget": "Budget if discussed, else null",
-  "next_followup": "Specific callback time/date agreed upon, else null"
-}`;
+  // ── Phone normalization ─────────────────────────────────────────────────────
+  // Normalize to last-10-digits for matching; keep raw for display
+  const rawPhone = String(phone || '').trim();
+  const displayPhone = rawPhone || null;
 
-    try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemPrompt }] },
-          contents: [{ role: 'user', parts: [{ text: `PROSPECT CLIENT CALL:\nCompany: ${companyName}\nContact: ${clientName}\nTranscript:\n${transcript}` }] }],
-          generationConfig: { temperature: 0.2, responseMimeType: 'application/json' },
-        }),
-      });
-      if (res.ok) {
-        const payload = await res.json();
-        const raw = payload?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (raw) {
-          extracted = extractJsonFromText(raw);
-        }
-      }
-    } catch (err) {
-      console.warn('[ClientIntel] Live Gemini extraction failed, falling back to heuristic:', err.message);
+  // Try to find the correct company from lead matched by phone
+  let resolvedCompany = companyName && !isInvalidCompanyName(companyName, executiveName) ? companyName : '';
+  if (!resolvedCompany && rawPhone) {
+    const matchedLead = findLeadByPhone(rawPhone);
+    if (matchedLead?.company && !isInvalidCompanyName(matchedLead.company, executiveName)) {
+      resolvedCompany = matchedLead.company;
+    } else if (matchedLead?.client_name && !isInvalidCompanyName(matchedLead.client_name, executiveName)) {
+      resolvedCompany = matchedLead.client_name;
     }
   }
-
-  // If live AI did not return, use strict heuristic extractor
-  if (!extracted) {
-    const h = extractFromTranscriptHeuristic({
-      transcript,
-      clientName,
-      companyName,
-      phone,
-      executiveName,
-      callDate,
-      promise,
-      nextAction,
-      leadEmail,
-    });
-    extracted = {
-      company_name: h.detectedCompany,
-      company_website: '',
-      location_hint: '',
-      contact_name: h.contact_name,
-      contact_email: h.contact_email,
-      contact_designation: h.contact_designation,
-      contact_department: h.contact_department,
-      contact_phone: h.contact_phone,
-      decision_maker: h.decision_maker,
-      seniority: h.seniority,
-      lead_temperature: h.lead_temperature,
-      lead_source: h.lead_source,
-      client_requirement: h.client_requirement,
-      current_vendor: h.current_vendor,
-      main_problem: h.main_problem,
-      budget: h.budget,
-      next_followup: h.next_followup,
-    };
+  if (!resolvedCompany && clientName && !isInvalidCompanyName(clientName, executiveName)) {
+    resolvedCompany = clientName;
   }
 
-  // Ensure target company is NOT Climeto, executive name, or phone number
-  let targetCompany = extracted.company_name || companyName || '';
-  if (isInvalidCompanyName(targetCompany, executiveName)) {
-    targetCompany = '';
+  // ── Transcript usability check ──────────────────────────────────────────────
+  const hasTranscript = isUsableTranscript(transcript);
+
+  // ── AI Extraction ───────────────────────────────────────────────────────────
+  const resolvedContactFallback =
+    clientName &&
+    !isInvalidPersonName(clientName, executiveName) &&
+    (!resolvedCompany || clientName.toLowerCase() !== resolvedCompany.toLowerCase())
+      ? clientName.trim()
+      : null;
+
+  let normalized = {
+    companyName: resolvedCompany || null,
+    contactName: resolvedContactFallback,
+    designation: null,
+    department: null,
+    decisionAuthority: null,
+    clientRequirement: null,
+    mainProblem: null,
+    budget: null,
+    currentVendor: null,
+    nextFollowup: null,
+    leadTemperature: null,
+    callSummary: null,
+  };
+
+  if (useLiveAi && hasTranscript) {
+    try {
+      const aiRaw = await runGeminiExtraction({
+        executiveName,
+        companyHint: resolvedCompany,
+        transcript,
+        model,
+        apiKey,
+      });
+
+      const aiNorm = normalizeAiResult(aiRaw, {
+        executiveName,
+        companyHint: resolvedCompany,
+        phone: rawPhone,
+      });
+
+      // Merge: AI overrides only where it found real values
+      normalized = {
+        companyName: aiNorm.companyName || resolvedCompany || null,
+        contactName: aiNorm.contactName || resolvedContactFallback,
+        designation: aiNorm.designation,
+        department: aiNorm.department,
+        decisionAuthority: aiNorm.decisionAuthority,
+        clientRequirement: aiNorm.clientRequirement,
+        mainProblem: aiNorm.mainProblem,
+        budget: aiNorm.budget,
+        currentVendor: aiNorm.currentVendor,
+        nextFollowup: aiNorm.nextFollowup,
+        leadTemperature: aiNorm.leadTemperature,
+        callSummary: aiNorm.callSummary,
+      };
+
+      console.log(
+        `[ClientIntel] AI extracted for call ${resolvedCallId}: company="${normalized.companyName}" contact="${normalized.contactName}" temp="${normalized.leadTemperature}"`,
+      );
+    } catch (err) {
+      console.warn(`[ClientIntel] Gemini extraction failed for call ${resolvedCallId}:`, err.message);
+      // Keep normalized as nulls — no fake data fallback
+    }
+  } else if (!hasTranscript) {
+    console.log(
+      `[ClientIntel] Skipping AI for call ${resolvedCallId} — transcript empty or placeholder.`,
+    );
+  } else if (!useLiveAi) {
+    console.log(`[ClientIntel] GEMINI_API_KEY not configured — no AI extraction for call ${resolvedCallId}.`);
   }
 
-  // Now enrich Category A (Company Profile) using verified MCA registry or live website
-  const companyEnriched = targetCompany ? await enrichCompanyProfile({
-    companyName: targetCompany,
-    domain: extracted.company_website || '',
-    locationHint: extracted.location_hint || '',
-  }) : {};
+  // ── Compile last_interaction ────────────────────────────────────────────────
+  const lastInteraction = callDate
+    ? `Call on ${new Date(callDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}`
+    : null;
 
-  const resolvedContactName = (extracted.contact_name && !isInvalidPersonName(extracted.contact_name, executiveName) && extracted.contact_name !== targetCompany)
-    ? extracted.contact_name
-    : (clientName && !isInvalidPersonName(clientName, executiveName) && clientName !== targetCompany
-        ? clientName
-        : null);
+  // ── Use next_followup from promise/nextAction if AI didn't find one ─────────
+  const resolvedNextFollowup =
+    normalized.nextFollowup ||
+    (promise && promise !== 'No firm promise' && promise !== 'Pending follow-up' ? promise : null) ||
+    null;
 
+  // ── Build fullIntel row (same keys as before — UI unchanged) ─────────────────
   const fullIntel = {
     target_type: targetType,
     target_id: targetId,
     lead_id: leadId,
-    call_id: callId || (targetType === 'call' ? targetId : null),
-    
-    // Category A: Company Profile (PROSPECT CLIENT COMPANY - NO FAKE DATA)
-    company_name: (companyEnriched.company_name && !isInvalidCompanyName(companyEnriched.company_name, executiveName))
-      ? companyEnriched.company_name
-      : (targetCompany || null),
-    company_website: companyEnriched.company_website || null,
-    industry: companyEnriched.industry || null,
-    company_email: companyEnriched.company_email || null,
-    company_phone: phone || null,
-    location: companyEnriched.location || null,
-    employee_count: companyEnriched.employee_count || null,
-    annual_turnover: companyEnriched.annual_turnover || null,
-    company_type: companyEnriched.company_type || null,
-    business_category: companyEnriched.business_category || null,
+    call_id: resolvedCallId,
 
-    // Category B: Contact Person Profile (PROSPECT CLIENT CONTACT - STRICTLY GROUNDED)
-    contact_name: resolvedContactName,
-    contact_email: resolvedContactName && extracted.contact_email && !/not disclosed|not stated|business email/i.test(extracted.contact_email) ? extracted.contact_email : null,
-    contact_designation: resolvedContactName && extracted.contact_designation && !/not disclosed|not stated/i.test(extracted.contact_designation) ? extracted.contact_designation : null,
-    contact_department: resolvedContactName && extracted.contact_department && !/not disclosed|not stated/i.test(extracted.contact_department) ? extracted.contact_department : null,
-    contact_phone: (extracted.contact_phone && isPhoneInTranscript(extracted.contact_phone, transcript) && !isInvalidPhoneNumber(extracted.contact_phone))
-      ? extracted.contact_phone
-      : (phone || null),
-    decision_maker: resolvedContactName && extracted.decision_maker && !/not disclosed|not stated/i.test(extracted.decision_maker) ? extracted.decision_maker : null,
-    seniority: resolvedContactName && extracted.seniority && !/not disclosed|not stated/i.test(extracted.seniority) ? extracted.seniority : null,
+    // Category A: Company Profile
+    company_name: normalized.companyName,
+    company_website: null,
+    industry: null,
+    company_email: null,
+    company_phone: displayPhone,
+    location: null,
+    employee_count: null,
+    annual_turnover: null,
+    company_type: null,
+    business_category: null,
 
-    // Category C: Sales Intelligence (ANALYSED FROM CALL)
-    lead_temperature: extracted.lead_temperature || null,
-    lead_source: extracted.lead_source || 'Calling',
-    client_requirement: extracted.client_requirement || null,
-    current_vendor: extracted.current_vendor && extracted.current_vendor !== 'Not Disclosed' ? extracted.current_vendor : null,
-    main_problem: extracted.main_problem && extracted.main_problem !== 'Not Disclosed' ? extracted.main_problem : null,
-    budget: extracted.budget && extracted.budget !== 'Not Disclosed' ? extracted.budget : null,
-    last_interaction: callDate ? `Call on ${new Date(callDate).toLocaleDateString('en-IN')}` : null,
-    next_followup: extracted.next_followup && extracted.next_followup !== 'Not Scheduled' ? extracted.next_followup : null,
+    // Category B: Contact Person Profile
+    contact_name: normalized.contactName,
+    contact_email: null,
+    contact_designation: normalized.designation,
+    contact_department: normalized.department,
+    contact_phone: displayPhone,
+    decision_maker: normalized.decisionAuthority,
+    seniority: null,
 
-    raw_transcript: transcript ? transcript.slice(0, 1000) : '',
-    extraction_source: companyEnriched.extraction_source || 'ai_verified',
-    is_verified: companyEnriched.is_verified ?? 1,
+    // Category C: Sales Intelligence
+    lead_temperature: normalized.leadTemperature,
+    lead_source: 'Calling',
+    client_requirement: normalized.clientRequirement,
+    current_vendor: normalized.currentVendor,
+    main_problem: normalized.mainProblem,
+    budget: normalized.budget,
+    last_interaction: lastInteraction,
+    next_followup: resolvedNextFollowup,
+
+    // Metadata
+    raw_transcript: hasTranscript ? transcript.slice(0, 1200) : '',
+    extraction_source: useLiveAi && hasTranscript ? 'gemini_ai' : 'unverified',
+    is_verified: 0,
   };
 
-  // Upsert into SQLite database
   const saved = upsertClientIntel(fullIntel);
+
+  // ── Deterministic Follow-up Extraction & Scheduling ────────────────────────
+  const cleanPromise =
+    promise && !/^(no firm promise|pending follow-up)$/i.test(String(promise).trim())
+      ? String(promise).trim()
+      : null;
+  const actionToSet =
+    normalized.followupAction ||
+    cleanPromise ||
+    (isValidFollowupAction(nextAction) ? nextAction : null) ||
+    (hasTranscript && resolvedNextFollowup ? 'Follow-up callback' : null);
+  const timingToParse = normalized.followupTiming || resolvedNextFollowup || actionToSet || '';
+
+  if (saved?.id && actionToSet && isValidFollowupAction(actionToSet)) {
+    const parsedDate = parseFollowupDate(timingToParse, callDate);
+    upsertFollowup({
+      clientId: saved.id,
+      sourceCallId: resolvedCallId,
+      action: actionToSet,
+      dueAt: parsedDate.dueAt,
+      dateConfidence: parsedDate.dateConfidence,
+      originalQuote:
+        normalized.followupQuote ||
+        (parsedDate.originalPhrase && !/^(pending follow-up|no firm promise)$/i.test(parsedDate.originalPhrase)
+          ? parsedDate.originalPhrase
+          : null) ||
+        cleanPromise ||
+        actionToSet,
+      assignedTo: executiveName || null,
+      createdBy: 'ai',
+    });
+  }
+
+  // ── Field Change Audit Logging ──────────────────────────────────────────────
+  if (existingRecord && saved?.id) {
+    const trackFields = [
+      ['budget', existingRecord.budget, normalized.budget],
+      ['client_requirement', existingRecord.client_requirement, normalized.clientRequirement],
+      ['current_vendor', existingRecord.current_vendor, normalized.currentVendor],
+      ['main_problem', existingRecord.main_problem, normalized.mainProblem],
+      ['lead_temperature', existingRecord.lead_temperature, normalized.leadTemperature],
+      ['contact_name', existingRecord.contact_name, normalized.contactName],
+      ['contact_designation', existingRecord.contact_designation, normalized.designation],
+    ];
+
+    for (const [fName, oldVal, newVal] of trackFields) {
+      if (newVal && oldVal && oldVal !== newVal) {
+        logFieldChange({
+          clientId: saved.id,
+          fieldName: fName,
+          oldValue: oldVal,
+          newValue: newVal,
+          sourceCallId: resolvedCallId,
+          changedBy: 'ai',
+        });
+      }
+    }
+  }
+
   return saved;
 }
 
+// ─── Helper: Extract from a Call ID ──────────────────────────────────────────
+
 /**
- * Helper to extract client intel for a call by ID
+ * Extract and save client intel for a call by ID.
+ * @param {string} callId
+ * @param {object} [opts]
+ * @param {boolean} [opts.force=false] - Re-analyze even if already cached
  */
-export async function extractClientIntelForCall(callId) {
+export async function extractClientIntelForCall(callId, { force = false } = {}) {
   const call = getCallById(callId);
   if (!call) throw new Error(`Call not found: ${callId}`);
 
+  // Phone normalization — use last-10 digits to find correct lead
+  const rawPhone = call.client_phone || call.phone || '';
+
   let companyName = call.company || '';
   let clientName = call.client_name || '';
-  let phone = call.client_phone || call.phone || '';
+  let phone = rawPhone;
   let leadEmail = '';
   const executiveName = call.executive_name || '';
 
@@ -516,8 +636,19 @@ export async function extractClientIntelForCall(callId) {
         clientName = lead.client_name;
       }
     }
-    if (!phone && lead.client_phone) phone = lead.client_phone;
+    if (lead.client_phone) phone = lead.client_phone;
     if (lead.email) leadEmail = lead.email;
+  }
+
+  // If no lead match by lead_id, try phone-based lookup
+  if (!companyName && rawPhone) {
+    const phoneLead = findLeadByPhone(rawPhone);
+    if (phoneLead) {
+      if (phoneLead.company && !isInvalidCompanyName(phoneLead.company, executiveName)) {
+        companyName = phoneLead.company;
+      }
+      if (!leadEmail && phoneLead.email) leadEmail = phoneLead.email;
+    }
   }
 
   // 3. Clean up clientName if invalid
@@ -534,6 +665,8 @@ export async function extractClientIntelForCall(callId) {
     if (/\b(ltd|limited|pvt|private|industries|polymers|plastics|packaging|corp|inc|llp|technologies|solutions|group|products|feeds|enterprises|pack|agro|foods|infra)\b/i.test(clientName)) {
       companyName = clientName;
       clientName = '';
+    } else if (!isInvalidCompanyName(clientName, executiveName)) {
+      companyName = clientName;
     }
   }
 
@@ -555,5 +688,6 @@ export async function extractClientIntelForCall(callId) {
     promise: call.promise || '',
     nextAction: call.next_action || call.nextAction || '',
     leadEmail,
+    force,
   });
 }
