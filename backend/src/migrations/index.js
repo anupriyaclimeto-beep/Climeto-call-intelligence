@@ -5,8 +5,11 @@ import { id as migration004Id, up as migration004Up } from './004_whatsapp_messa
 import { id as migration005Id, up as migration005Up } from './005_pitch_training.js';
 import { id as migration006Id, up as migration006Up } from './006_knowledge_docs.js';
 import { id as migration007Id, up as migration007Up } from './007_client_intel.js';
+import { id as migration007AuthId, up as migration007AuthUp } from './007_user_auth.js';
 import { id as migration008Id, up as migration008Up } from './008_company_dossier.js';
+import { id as migration008TasksId, up as migration008TasksUp } from './008_tasks.js';
 import { id as migration009Id, up as migration009Up } from './009_call_extractions.js';
+import { id as migration009FeedbackId, up as migration009FeedbackUp } from './009_task_feedback.js';
 import { id as migration010Id, up as migration010Up } from './010_client_timeline_followups.js';
 import { id as migration011Id, up as migration011Up } from './011_web_enrichment.js';
 
@@ -18,8 +21,11 @@ const migrations = [
   { id: migration005Id, up: migration005Up },
   { id: migration006Id, up: migration006Up },
   { id: migration007Id, up: migration007Up },
+  { id: migration007AuthId, up: migration007AuthUp },
   { id: migration008Id, up: migration008Up },
+  { id: migration008TasksId, up: migration008TasksUp },
   { id: migration009Id, up: migration009Up },
+  { id: migration009FeedbackId, up: migration009FeedbackUp },
   { id: migration010Id, up: migration010Up },
   { id: migration011Id, up: migration011Up },
 ];
