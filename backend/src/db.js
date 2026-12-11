@@ -250,16 +250,16 @@ export async function initializeDb() {
   // Versioned migrations (webhook_events, campaign_events, indexes).
   runMigrations(db, { persist: persistDb });
 
+  const isTestEnv = process.env.NODE_ENV === 'test';
   const row = get('SELECT COUNT(*) AS count FROM calls');
-  // Only seed mock data when WORKSPACE_SAMPLE_DATA=true is explicitly set.
-  // Never seed in production or when real Supabase bridge is configured.
+  // Only seed sample data in test mode or when WORKSPACE_SAMPLE_DATA=true (and never in live Supabase mode).
   const hasSupabaseBridge = Boolean(process.env.SUPABASE_BRIDGE_DATABASE_URL?.trim());
-  if ((row?.count ?? 0) === 0 && shouldSeedSampleData && !hasSupabaseBridge) {
+  if ((row?.count ?? 0) === 0 && (isTestEnv || (shouldSeedSampleData && !hasSupabaseBridge))) {
     seedLocalData();
   }
 
-  // Permanently purge legacy mock/seed rows when running with real Supabase data or sample data disabled
-  if (hasSupabaseBridge || !shouldSeedSampleData) {
+  // Permanently purge legacy mock/seed rows when running with real Supabase data or sample data disabled (outside tests)
+  if (!isTestEnv && (hasSupabaseBridge || !shouldSeedSampleData)) {
     const MOCK_CALL_IDS = ['call-01', 'call-02', 'call-03', 'call-04', 'call-05', 'call-06', 'call-07', 'call-08', 'call-09', 'call-10'];
     const mockPh = MOCK_CALL_IDS.map(() => '?').join(',');
     run(`DELETE FROM call_extractions WHERE call_id IN (${mockPh})`, MOCK_CALL_IDS);
